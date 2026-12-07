@@ -14,11 +14,14 @@ The design and the sources behind it are in [DESIGN.md](DESIGN.md).
 
 ## What you plug in
 
-Bench needs three things from you, all in Settings:
+Bench needs four things from you, all in Settings:
 
 1. **Providers.** Settings → Connections → Connect, or `bench connect copilot|grok|claude|cursor`. Bench runs the CLI's official installer when it is missing, adds it to `bench.toml`, runs its sign-in (the browser opens; the link and the one-time code also show in Bench), and sends one test prompt. `--use` makes every agent use it.
-2. **MCP servers.** The servers you set up in each CLI's own config (`~/.copilot/mcp-config.json`, `~/.cursor/mcp.json`, `~/.claude.json`). Bench lists them in Settings → Connections, tests them, and lets an agent use the ones on its `mcp` list.
-3. **Secrets.** The keys and tokens those tools read from the environment: `GH_TOKEN`, an MCP server's API key, `DATABRICKS_TOKEN`. Set them in Settings → Secrets or with `bench secret set NAME`. They stay in the OS keychain (or a 0600 file in `~/.local/state/bench/`, outside the workspace). They go to the agents you name (or all). They never go in a prompt or show again.
+2. **MCP servers.** Two kinds:
+   - A remote server that Bench signs in to: Settings → Connections → Add MCP server, or `bench mcp add <name> <url> --agent <agent>`. Bench finds the server's sign-in, opens the browser, keeps the token, and gives it to the agents (see Accounts and MCP sign-in).
+   - The servers you set up in each CLI's own config (`~/.copilot/mcp-config.json`, `~/.cursor/mcp.json`, `~/.claude.json`). Bench lists them, tests them, and lets an agent use the ones on its `mcp` list. A server that answers 401 gets a Sign in button.
+3. **Accounts.** Settings → Accounts: every sign-in (MCP servers, Microsoft 365, GitHub), its state, and who may use it. `bench account ls|login|logout`.
+4. **Secrets.** Plain keys and tokens that tools read from the environment: an MCP server's API key, `DATABRICKS_TOKEN`. Set them in Settings → Secrets or with `bench secret set NAME`. They stay in the OS keychain (or a 0600 file in `~/.local/state/bench/`, outside the workspace). They go to the agents you name (or all; a GitHub token only to the agents that work on GitHub). Settings → Secrets shows who uses each one and when a run last got it. They never go in a prompt or show again.
 
 The rest runs on your machine: the inbox, schedules, memory, the runs and their logs.
 
@@ -275,10 +278,43 @@ GitHub notifications need no setup: Bench reads them with `gh` every 5 minutes (
 There are three ways in. Pick the one that your tenant allows.
 
 1. **Drop folder (needs no approval).** In Teams, open the meeting's Recap, then Transcript, then Download (.docx or .vtt). Put the file in `~/Bench/drop/`. The scribe writes a meeting note with decisions and action items. A mail saved as `.eml` works the same way.
-2. **Microsoft Graph (needs an app registration).** Settings → Start has a request for IT you can copy. Register a public client app in Entra ID and set `sources.graph` in `bench.toml`. Then run `bench graph login`. Bench polls your calendar for meeting transcripts, and optionally your chats and mail. It writes what it finds into `drop/`. Transcripts need `OnlineMeetingTranscript.Read.All`, which always needs admin consent. `Chat.Read` and `Mail.Read` need admin consent when your tenant blocks user consent.
+2. **Microsoft Graph (needs an app registration).** Settings → Start has a request for IT you can copy. Register a public client app in Entra ID and set `sources.graph` in `bench.toml`. Then sign in in Settings → Accounts → Microsoft 365, or run `bench graph login` in a terminal. Bench polls your calendar for meeting transcripts, and optionally your chats and mail. It writes what it finds into `drop/`. Transcripts need `OnlineMeetingTranscript.Read.All`, which always needs admin consent. `Chat.Read` and `Mail.Read` need admin consent when your tenant blocks user consent.
 3. **Work IQ MCP in Copilot CLI (needs admin consent).** If your tenant enables Work IQ, run `copilot mcp enable WorkIQ` and add `"WorkIQ"` to the scribe's `mcp` list.
 
 A script or a Power Automate flow can also add an event: `bench event --source teams --dedupe <id> "<text>"`, or a POST to `/api/events` with your owner token (`bench token` prints it). Bench treats the text as outside content (see Safety). The event goes to the lead, or to `--agent`; that agent answers in its own chat.
+
+## Accounts and MCP sign-in
+
+Bench signs in to remote MCP servers with OAuth, so you need no API key for a server that has a sign-in. It follows the MCP authorization spec (revision 2026-07-28) for a native app (RFC 8252):
+
+1. **Add the server.** Settings → Connections → Add MCP server (name, URL, the agents that use it; a client id and scopes are optional), or `bench mcp add linear https://mcp.linear.app/mcp --agent github`. Bench puts the name on the agents' `mcp` lists in `bench.toml`.
+2. **Bench finds the sign-in.** It sends one MCP request. The 401 answer names the server's metadata (RFC 9728); that names the authorization server, and Bench reads its metadata (RFC 8414, or OpenID Connect discovery). Bench uses a metadata document only when its `issuer` is the one it asked for, and only a server that offers PKCE S256.
+3. **Bench gets a client id.** In this order: the client id you give (the form, or `[accounts.mcp.<name>] client_id` in `bench.toml`); a Client ID Metadata Document when the server supports them and you host one (`[accounts] client_metadata_url`, an HTTPS URL; Bench on 127.0.0.1 cannot serve one itself); else dynamic client registration as a native app.
+4. **You sign in in the browser.** The authorization request has PKCE S256, a `state` and the `resource` (the server's URL). The browser comes back to `http://127.0.0.1:<port>/oauth/callback`. That page needs no session cookie (the browser does not send a SameSite=Strict cookie on a redirect from another site); it needs a `state` that Bench made in the last ten minutes, and that state works once. Bench checks `iss` (RFC 9207) before it sends the code anywhere.
+5. **Bench keeps the token.** The access token, the refresh token and the client registration go in the private store (the OS keychain, or a 0600 file outside the workspace). The `accounts` table holds only what the pages show.
+
+How each agent CLI gets the token:
+
+| CLI | How it gets Bench's MCP servers |
+| --- | --- |
+| Copilot CLI, Cursor CLI, Grok Build (ACP) | When `initialize` says `mcpCapabilities.http`, in `session/new` and `session/load`: `{"type": "http", "name", "url", "headers": [{"name": "Authorization", "value": "Bearer …"}]}`. Otherwise none go, and the live log says to sign in inside the CLI. |
+| Claude Code | A per-run `--mcp-config` file (0600, in the private store's folder, deleted after the run) with `--strict-mcp-config`. Each Bench server has a `headersHelper` that runs `bench mcp-token <server>` with the run's own token, so a long run gets a fresh token. The agent's other servers are copied from Claude Code's config into the same file, so strict mode loses none. |
+| A stdio server, or a CLI without HTTP MCP | The CLI's own sign-in. Settings → Connections → Sign in in the CLI runs `claude mcp login <name>` or `cursor-agent mcp login <name>` in a terminal that Bench drives, and shows the link and the code. Copilot CLI and Grok Build document no such command: sign in inside the CLI (`/mcp` in Copilot CLI, `/mcps` in Grok). |
+
+Rules:
+
+- Only agents with the server on their `mcp` list get it. An account's "Who" list (Settings → Accounts) narrows that; empty means every agent with the server on its list.
+- A token that expires within five minutes is refreshed before the run, one refresh at a time per account. When the server refuses the refresh (`invalid_grant`), the account shows "Sign in" and runs get no token for it.
+- Sign out calls the server's revocation endpoint when it has one, then forgets the token.
+- A run in quarantine gets no MCP token.
+- No token goes in a prompt. Bench replaces every token a run holds with `[redacted]` on each line it records: the run file (`.jsonl`), the log (`.log`), the live log, and the answer.
+- An agent cannot run `bench mcp-token`, `bench account` or `bench mcp` itself (they are owner-only rules in `decide()` and Claude Code's deny list). `bench mcp-token` answers only a run token, and only for a server the run's agent may use.
+
+**Microsoft 365.** Settings → Accounts → Microsoft 365 → Sign in uses the authorization code flow with PKCE. In your Entra app registration, add the redirect URI `http://127.0.0.1:7380/oauth/callback` (Bench's port) under "Mobile and desktop applications". `bench graph login` keeps the device code flow for a terminal. An old `.bench/graph.json` moves into the private store once.
+
+**GitHub.** When `gh` is signed in, Settings → Accounts shows it (status only). Bench has no GitHub app of its own. To sign in from Bench with the device flow, register your own GitHub OAuth app (device flow on) and set `[accounts.github] client_id = "..."`. Bench gives that token (as `GH_TOKEN`) only to agents that work on GitHub: `gh` on their `shell` list, or a GitHub MCP server on their `mcp` list. `GH_TOKEN` and `GITHUB_TOKEN` from Bench's own environment or from Secrets go to the same agents only, unless the secret names its agents.
+
+Untested against real servers: the sign-in follows the spec and is tested against a fake authorization server and a fake MCP server in the test process. The `mcpServers` hand-off to Copilot, Cursor and Grok, Claude Code's `headersHelper`, and `claude mcp login` / `cursor-agent mcp login` are not tested against the real CLIs yet.
 
 ## Databricks, Fabric, GitHub
 
@@ -298,10 +334,11 @@ A script or a Power Automate flow can also add an event: `bench event --source t
 - Each agent may run only the commands in its `shell` list. `"*"` allows all; use it only in a sandbox. Bench always refuses these commands:
   - `git push` unless the agent has `push = true`;
   - `git -c`, `git -cKEY=VALUE`, `--config-env`, `--exec-path`, and `git config KEY VALUE` (each can run any program);
-  - `bench secret`, `bench token`, `bench answer`, `bench rollback`, `bench open`, `bench serve` and the other setup commands.
+  - `bench secret`, `bench token`, `bench answer`, `bench rollback`, `bench open`, `bench serve`, `bench account`, `bench mcp`, `bench mcp-token` and the other setup commands.
 - A command that Bench cannot read for sure asks you first, also with `"*"`: a variable (`$X`, `${X}`), a substitution (`$(...)`, backticks), `eval`, `source`, `bash -c`, a here-string (`<<<`), or a `GIT_*`, `LD_*` or `DYLD_*` assignment.
 - Each worktree that Bench creates has its own pre-push hook. The hook refuses a push unless the agent has `push = true`. The repo's other hooks stay.
 - A web fetch asks you unless its host is on the agent's `fetch` list (for example `fetch = ["docs.python.org"]`; default empty). An MCP tool runs without asking only when the CLI names its server exactly and the server is on the agent's `mcp` list. "Allow for this task" remembers the program and its subcommand (`npm test`, `git commit`), or the MCP server and tool, never a kind of tool.
+- MCP tokens and other account tokens stay in the private store. A run gets only the tokens of the servers its agent may use, and Bench redacts them on every line it records (see Accounts and MCP sign-in).
 - Agents do not get environment variables that look like secrets (…TOKEN, …KEY, …PASSWORD, cloud keys), except the ones the agent CLIs sign in with (`pass_env` in `bench.toml`). They never get `GIT_*`, `LD_*` or `DYLD_*` variables.
 - The prompt goes to Claude Code on stdin, not on the command line, where other processes can see it.
 - Before Bench runs an agent, it checks the provider: a provider that the connection check marks broken does not run; the chat says why and how to fix it, with Retry.

@@ -24,11 +24,13 @@ from litewriter import LiteWriter, Tx
 from stario import App, Context, Handler, Writer
 from stario.json import loads
 
-from app import data, repos, urls
+from app import configure, data, repos, urls
+from app.accounts import Account, Accounts, resolve
 from app.connectors import Connections
 from app.data import CHAT, task_thread
 from app.engine import Engine, token_digest
 from app.guard import mint_open_key
+from app.oauth import OAuthError
 from app.prompts import external_block
 from app.schedule import ScheduleError, iso, next_time, parse_when
 from app.text import fence_pastes
@@ -155,6 +157,7 @@ class Api:
     engine: Engine
     supervised: bool = False
     connections: Connections | None = None
+    accounts: Accounts | None = None
 
     def register(self, app: App) -> None:
         guard = [require_token(self.ws, self.db)]
@@ -193,6 +196,11 @@ class Api:
             (urls.API_CONNECTIONS_REFRESH, self.connections_refresh),
             (urls.API_CONNECTION_TEST, self.connection_test),
             (urls.API_OPEN_KEY, self.open_key),
+            (urls.API_ACCOUNTS, self.accounts_list),
+            (urls.API_ACCOUNT_LOGIN, self.account_login),
+            (urls.API_ACCOUNT_LOGOUT, self.account_logout),
+            (urls.API_MCP_ADD, self.mcp_add),
+            (urls.API_MCP_TOKEN, self.mcp_token),
         ):
             app.add(route, self._wrap(fn), middleware=guard)
 
@@ -204,6 +212,8 @@ class Api:
                 reply(w, {"error": str(e)}, e.status)
             except WorkspaceError as e:
                 reply(w, {"error": str(e)}, 503)
+            except OAuthError as e:
+                reply(w, {"error": str(e)}, 502)
 
         return handler
 
@@ -808,3 +818,83 @@ class Api:
         """`bench open`: a one-time key for /open, good for two minutes."""
         _owner(c, "open Bench in a browser")
         reply(w, {"key": await mint_open_key(self.db)}, 201)
+
+    # Accounts --------------------------------------------------------------------------
+
+    def _accounts(self) -> Accounts:
+        if self.accounts is None:
+            raise BadRequest("accounts are off", 503)
+        return self.accounts
+
+    def _account_json(self, a: Account, settings: Settings | None) -> dict[str, Any]:
+        out: dict[str, Any] = {k: v for k, v in asdict(a).items()}
+        out["used_by"] = list(a.users(settings)) if settings is not None else []
+        return out
+
+    async def accounts_list(self, c: Context, w: Writer) -> None:
+        _owner(c, "list the accounts")
+        accounts = self._accounts()
+        await accounts.check_gh()
+        try:
+            settings: Settings | None = self.ws.settings()
+        except WorkspaceError:
+            settings = None
+        rows = [self._account_json(a, settings) for a in accounts.all()]
+        reply(
+            w,
+            {
+                "accounts": rows,
+                "devices": {
+                    k: {"url": v["url"], "code": v["code"]} for k, v in accounts.devices.items()
+                },
+            },
+        )
+
+    async def account_login(self, c: Context, w: Writer) -> None:
+        """Start a sign-in: the answer holds the URL to open (and GitHub's code)."""
+        _owner(c, "sign in to an account")
+        name = resolve(_text(await _body(c), "name", limit=100))
+        reply(w, {"account": name, **await self._accounts().sign_in(name)})
+
+    async def account_logout(self, c: Context, w: Writer) -> None:
+        _owner(c, "sign out of an account")
+        name = resolve(_text(await _body(c), "name", limit=100))
+        if self._accounts().get(name) is None:
+            raise BadRequest("no such account", 404)
+        revoked = await self._accounts().sign_out(name)
+        reply(w, {"account": name, "revoked": revoked})
+
+    async def mcp_add(self, c: Context, w: Writer) -> None:
+        """Add a remote MCP server: discover its sign-in, keep it as an account, put it on the
+        agents' `mcp` lists. The answer holds the URL to open when it wants a sign-in."""
+        _owner(c, "add an MCP server")
+        body = await _body(c)
+        name = _text(body, "name", limit=64)
+        url = _text(body, "url", limit=2000)
+        agents = [str(a) for a in cast(list[object], body.get("agents") or [])]
+        scopes = tuple(_text(body, "scopes", required=False, limit=2000).split())
+        client_id = _text(body, "client_id", required=False, limit=500)
+        settings = self.ws.settings()
+        if bad := [a for a in agents if a not in settings.agents]:
+            raise BadRequest(f"no agent {', '.join(bad)}")
+        acct, auth_url = await self._accounts().add_mcp(name, url, client_id, scopes)
+        added = configure.add_mcp_server(self.ws, name, agents) if agents else []
+        reply(
+            w, {"account": acct.id, "status": acct.status, "url": auth_url, "added_to": added}, 201
+        )
+
+    async def mcp_token(self, c: Context, w: Writer) -> None:
+        """`bench mcp-token <server>`: Claude Code's headersHelper, in a run. A run token only:
+        the agent of the run must have the server on its `mcp` list and the account must allow
+        it. Each call refreshes the token when it expires within five minutes."""
+        caller = _who(c)
+        if caller.owner:
+            raise BadRequest("only an agent run asks for an MCP token", 403)
+        server = c.match.params["server"]
+        agent = self.ws.settings().agents.get(caller.agent)
+        if agent is None:
+            raise BadRequest("no such agent", 403)
+        grant = await self._accounts().grant(agent, server)
+        if grant is None:
+            raise BadRequest(f"{agent.name} may not use the MCP server {server}", 403)
+        reply(w, {"headers": grant.headers()})

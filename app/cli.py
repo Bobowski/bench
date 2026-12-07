@@ -7,10 +7,12 @@ workspace) for $BENCH_HOME (default ~/Bench), and the port from BENCH_PORT (7380
 """
 
 import argparse
+import contextlib
 import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, cast
@@ -897,6 +899,98 @@ def cmd_graph_poll(a: argparse.Namespace) -> None:
         print(line)
 
 
+# Accounts and MCP sign-in -------------------------------------------------------
+
+
+def _owner_only(what: str) -> None:
+    if ENV.bench_agent or ENV.bench_token:
+        raise CliError(f"an agent may not {what}")
+
+
+def _browse(r: dict[str, Any], name: str, wait: float = 600) -> None:
+    """Open the sign-in page, print it too, and wait until the account is signed in."""
+    import webbrowser
+
+    url = str(r.get("url") or "")
+    if not url:
+        print(f"{name}: no sign-in needed.")
+        return
+    if r.get("code"):
+        print(f"Code: {r['code']}")
+    print(f"Sign in here: {url}")
+    with contextlib.suppress(Exception):
+        webbrowser.open(url)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        time.sleep(2)
+        rows = call("GET", "/api/accounts")["accounts"]
+        acct = next((x for x in rows if x["id"] == name), None)
+        if acct and acct["status"] == "signed-in":
+            print(f"Signed in to {acct['name']}.")
+            return
+        if acct and acct["status"] == "needs-sign-in" and acct.get("detail"):
+            raise CliError(acct["detail"])
+    raise CliError("no sign-in within 10 minutes: run the command again")
+
+
+def cmd_account(a: argparse.Namespace) -> None:
+    _owner_only("sign in to accounts")
+    if a.account_cmd == "ls":
+        r = call("GET", "/api/accounts")
+        if a.json:
+            return show(r, True)
+        for x in r["accounts"]:
+            users = ", ".join(x["used_by"]) or "nobody"
+            extra = " · ".join(
+                v
+                for v in (
+                    x["who"],
+                    f"expires {x['expires'][:16]} UTC" if x["expires"] else "",
+                    x["detail"],
+                )
+                if v
+            )
+            print(
+                f"  {x['status']:<14} {x['id']:<24} used by {users}"
+                + (f"  ({extra})" if extra else "")
+            )
+        for k, d in r.get("devices", {}).items():
+            print(f"  {k}: enter {d['code']} at {d['url']}")
+        return None
+    from app.accounts import resolve
+
+    name = resolve(a.name)
+    if a.account_cmd == "logout":
+        r = call("POST", "/api/accounts/logout", {"name": name})
+        print(f"Signed out of {name}" + (" (revoked at the server)." if r.get("revoked") else "."))
+        return None
+    _browse(call("POST", "/api/accounts/login", {"name": name}), name)
+    return None
+
+
+def cmd_mcp_add(a: argparse.Namespace) -> None:
+    _owner_only("add MCP servers")
+    body = {
+        "name": a.name,
+        "url": a.url,
+        "agents": a.agent or [],
+        "client_id": a.client_id or "",
+        "scopes": " ".join(a.scope or []),
+    }
+    r = call("POST", "/api/mcp", body)
+    if r.get("added_to"):
+        print(f"Added {a.name} to: {', '.join(r['added_to'])}")
+    _browse(r, r["account"])
+
+
+def cmd_mcp_token(a: argparse.Namespace) -> None:
+    """Claude Code's headersHelper: print the run's headers for one MCP server as JSON."""
+    if not ENV.bench_token:
+        raise CliError("only an agent run asks for an MCP token (BENCH_TOKEN is not set)")
+    r = call("GET", f"/api/mcp-token/{urllib.parse.quote(a.server, safe='')}")
+    print(dumps(r.get("headers", {})))
+
+
 # Parser ---------------------------------------------------------------------------
 
 
@@ -1117,10 +1211,38 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("-f", "--follow", action="store_true", help="keep printing while it runs")
     s.set_defaults(fn=cmd_log)
 
+    account = sub.add_parser(
+        "account", help="sign-ins: MCP servers, Microsoft 365, GitHub"
+    ).add_subparsers(dest="account_cmd", required=True)
+    s = account.add_parser("ls", help="every account, its state and who may use it")
+    s.set_defaults(fn=cmd_account)
+    s = account.add_parser("login", help="sign in (opens the browser): graph, github, or a server")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_account)
+    s = account.add_parser("logout", help="sign out: revoke at the server, forget the token")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_account)
+
+    mcp = sub.add_parser("mcp", help="remote MCP servers that Bench signs in to").add_subparsers(
+        dest="mcp_cmd", required=True
+    )
+    s = mcp.add_parser("add", help="add a server: Bench finds its sign-in and opens the browser")
+    s.add_argument("name")
+    s.add_argument("url")
+    s.add_argument("--agent", action="append", help="put it on this agent's mcp list (repeat)")
+    s.add_argument("--client-id", help="a client id you registered at the server")
+    s.add_argument("--scope", action="append", help="a scope to ask for (repeat)")
+    s.set_defaults(fn=cmd_mcp_add)
+    s = sub.add_parser("mcp-token", help="(Claude Code's headersHelper) the headers for a server")
+    s.add_argument("server")
+    s.set_defaults(fn=cmd_mcp_token)
+
     graph = sub.add_parser("graph", help="Microsoft Graph source").add_subparsers(
         dest="graph_cmd", required=True
     )
-    s = graph.add_parser("login", help="sign in with the device code flow")
+    s = graph.add_parser(
+        "login", help="sign in with the device code flow (or Settings → Accounts in the browser)"
+    )
     s.set_defaults(fn=cmd_graph_login)
     s = graph.add_parser("poll", help="fetch new transcripts, chats and mail into drop/ once")
     s.set_defaults(fn=cmd_graph_poll)

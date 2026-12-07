@@ -3,9 +3,12 @@
 The source writes what it finds as files into the drop folder, so a downloaded transcript and a
 fetched one take the same path: the drop watcher turns each file into a task for the scribe.
 
-Sign-in is the OAuth device code flow with your own Entra app registration (a public client):
-`bench graph login` prints a code, you sign in in the browser, Bench keeps the refresh token in
-`.bench/graph.json` (mode 600). Delegated permissions:
+Sign-in uses your own Entra app registration (a public client). Settings → Accounts → Microsoft
+365 → Sign in is the authorization code flow with PKCE: the browser comes back to
+`http://127.0.0.1:<port>/oauth/callback` (add that redirect URI under "Mobile and desktop
+applications"). `bench graph login` is the device code flow, for a terminal. Bench keeps the
+tokens in the private store (`app/keys.py`, account `graph`); an old `.bench/graph.json` moves
+there once. Delegated permissions:
 
 - `Calendars.Read`, `OnlineMeetings.Read`: find your meetings (user consent is usually enough).
 - `OnlineMeetingTranscript.Read.All`: read transcripts. Microsoft requires admin consent.
@@ -26,7 +29,8 @@ from typing import Any, cast
 
 from stario.json import dumps, loads
 
-from app.keys import write_private
+from app.accounts import load_secret, save_secret
+from app.oauth import Token, token_from
 from app.workspace import GraphSource, Workspace
 
 GRAPH = "https://graph.microsoft.com/v1.0"
@@ -70,6 +74,7 @@ class GraphClient:
 
     @property
     def token_file(self) -> Path:
+        """Where older Bench kept the token; `stored` moves it to the private store."""
         return self.ws.state / "graph.json"
 
     @property
@@ -107,28 +112,54 @@ class GraphClient:
         raise GraphError("the sign-in code expired: run `bench graph login` again")
 
     def _save(self, token: dict[str, Any]) -> None:
-        self.ws.state.mkdir(parents=True, exist_ok=True)
-        token["expires_at"] = time.time() + int(token.get("expires_in", 3600)) - 120
-        write_private(self.token_file, dumps(token))  # 0600 from the start
+        old = self.stored()
+        fresh = token_from(token, old.refresh_token if old else "")
+        secret = load_secret(self.ws, "graph")
+        secret["token"] = fresh.to_json()
+        save_secret(self.ws, "graph", secret)
+
+    def stored(self) -> Token | None:
+        """The token in the private store; an old `.bench/graph.json` moves there once."""
+        secret = load_secret(self.ws, "graph")
+        raw = secret.get("token")
+        if isinstance(raw, dict):
+            return Token.from_json(cast(dict[str, Any], raw))
+        if self.token_file.is_file():
+            try:
+                old = cast(dict[str, Any], loads(self.token_file.read_text()))
+            except ValueError:
+                old = {}
+            if old.get("access_token"):
+                token = Token(
+                    str(old["access_token"]),
+                    str(old.get("refresh_token", "")),
+                    float(old.get("expires_at") or 0),
+                    str(old.get("scope", "")),
+                )
+                secret["token"] = token.to_json()
+                save_secret(self.ws, "graph", secret)
+                self.token_file.unlink(missing_ok=True)
+                return token
+            self.token_file.unlink(missing_ok=True)
+        return None
 
     def access_token(self) -> str:
-        if not self.token_file.exists():
-            raise GraphError("not signed in: run `bench graph login`")
-        token = cast(dict[str, Any], loads(self.token_file.read_text()))
-        if time.time() < float(token.get("expires_at", 0)):
-            return str(token["access_token"])
+        token = self.stored()
+        if token is None:
+            raise GraphError("not signed in: Settings → Accounts, or `bench graph login`")
+        if not token.expires_within(120):
+            return token.access_token
         fresh = _post_form(
             f"{LOGIN}/{self.src.tenant}/oauth2/v2.0/token",
             {
                 "client_id": self.src.client_id,
                 "grant_type": "refresh_token",
-                "refresh_token": str(token.get("refresh_token", "")),
+                "refresh_token": token.refresh_token,
                 "scope": " ".join(scopes(self.src)),
             },
         )
         if "access_token" not in fresh:
             raise GraphError(f"token refresh failed: {fresh.get('error')}")
-        fresh.setdefault("refresh_token", token.get("refresh_token"))
         self._save(fresh)
         return str(fresh["access_token"])
 

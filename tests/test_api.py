@@ -198,7 +198,7 @@ async def test_secrets_reach_only_their_agents_and_never_show(client, home):
     assert path.parent.stat().st_mode & 0o777 == 0o700
     assert home not in path.parents
     page = (await client.get(SETUP.href(query={"tab": "secrets"}))).text
-    assert "GH_TOKEN" in page and "for github" in page and "ghp-1" not in page
+    assert "GH_TOKEN" in page and "used by github" in page and "ghp-1" not in page
     ws = Workspace(home)
     s = ws.settings()
 

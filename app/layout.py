@@ -94,6 +94,7 @@ ICONS = {
     "code": "m16 18 6-6-6-6M8 6l-6 6 6 6",
     "image": "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM21 15l-5-5L5 21",
     "x": "M18 6 6 18M6 6l12 12",
+    "key": "M15 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM12 10v11M12 15h3M12 18h2",
     "dice": "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8.5 8.5h.01M15.5 15.5h.01M15.5 8.5h.01M8.5 15.5h.01M12 12h.01",
 }
 
@@ -127,6 +128,13 @@ STATUS = {
     "conn-off": ("○", "Off", "s-muted"),
     "conn-unknown": ("?", "Not checked", "s-muted"),
     "conn-checking": ("●", "Checking", "s-run"),
+    # accounts (sign-ins)
+    "acct-signed-in": ("✓", "Signed in", "s-ok"),
+    "acct-needs-sign-in": ("!", "Sign in", "s-warn"),
+    "acct-signed-out": ("○", "Signed out", "s-muted"),
+    "acct-open": ("✓", "Open", "s-ok"),
+    "acct-cli": ("✓", "Via CLI", "s-ok"),
+    "acct-api-key": ("•", "API key", "s-muted"),
     # upgrades
     "up-approval": ("?", "Needs you", "s-act"),
     "up-requested": ("●", "Queued", "s-run"),

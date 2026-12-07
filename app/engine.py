@@ -35,6 +35,7 @@ from litewriter import LiteWriter, Tx
 from stario import App, Relay
 
 from app import acp, connectors, data, procs, repos, runner, vault
+from app.accounts import Accounts, github_agent
 from app.config import agent_env
 from app.data import (
     CHAT,
@@ -47,6 +48,7 @@ from app.data import (
     thread_task_id,
 )
 from app.graph import GraphClient, GraphError
+from app.mcpaccess import Redactor, claude_config, write_claude_config
 from app.notify import Notifier
 from app.prompts import NO_REPLY, RunContext, build, is_external
 from app.proof import PR_URL, Proof, Proofs, diff_for
@@ -100,6 +102,7 @@ class Engine:
     url: str
     release: str = "installed"  # the commit of Bench's own code that runs now
     connections: connectors.Connections | None = None
+    accounts: Accounts | None = None  # MCP, Microsoft 365 and GitHub sign-ins
     poll_every: float = 3.0
     busy: set[tuple[str, str]] = field(default_factory=set)  # (agent, thread) with a worker
     procs: dict[int, asyncio.subprocess.Process] = field(default_factory=dict)
@@ -111,6 +114,7 @@ class Engine:
     db_path: Path | None = None  # the database file, when it is not in .bench/
     line_limit: int = 16 * 1024 * 1024  # the longest line a CLI may print
     grace: float = 5.0  # seconds between TERM and KILL when Bench stops a run
+    user_home: Path = field(default_factory=Path.home)  # where the CLIs keep their own config
     _wake: asyncio.Future[None] | None = None
 
     # Wiring ---------------------------------------------------------------------
@@ -497,7 +501,13 @@ class Engine:
     ) -> dict[str, str]:
         """The run's environment. BENCH_TOKEN is the run's own token (it ends with the run),
         never your owner token: the API knows the agent, its task and its chat from it."""
-        env = agent_env(passed) | vault.env_for(self.ws, req.agent.name)
+        env = agent_env(passed)
+        if not github_agent(req.agent):
+            # A GitHub token from Bench's own environment goes only to agents that work on
+            # GitHub; Copilot CLI signs in with its own login (or COPILOT_GITHUB_TOKEN).
+            for name in vault.GITHUB_NAMES:
+                env.pop(name, None)
+        env |= vault.env_for(self.ws, req.agent)
         bin_dir = str(Path(sys.executable).parent)
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env.update(
@@ -520,13 +530,56 @@ class Engine:
         task: Task | None,
         attempt: int,
     ) -> Outcome:
+        suffix = "" if attempt == 1 else f".{attempt}"
+        req, mcp_file, extra_env = await self._mcp_access(req, run_id, suffix)
+        try:
+            return await self._spawn_with(app, req, settings, run_id, task, suffix, extra_env)
+        finally:
+            if mcp_file is not None:
+                mcp_file.unlink(missing_ok=True)  # the run's MCP config ends with the run
+
+    async def _mcp_access(
+        self, req: RunRequest, run_id: int, suffix: str
+    ) -> tuple[RunRequest, Path | None, dict[str, str]]:
+        """The MCP servers Bench signed in to for this run (none in quarantine), and Bench's
+        GitHub sign-in for an agent that works on GitHub. Claude Code gets a per-run
+        --mcp-config file in the private store's folder."""
+        extra: dict[str, str] = {}
+        if self.accounts is None or req.scope.quarantine:
+            return req, None, extra
+        if gh := await self.accounts.github_token(req.agent):
+            extra["GH_TOKEN"] = gh
+        grants = await self.accounts.grants(req.agent)
+        if not grants:
+            return req, None, extra
+        if is_acp(req.provider):
+            return replace(req, mcp=grants), None, extra
+        managed = {g.name for g in grants}
+        others = {
+            k: v
+            for k, v in connectors.mcp_configs("claude", self.user_home, self.ws.home).items()
+            if k in req.agent.mcp and k not in managed
+        }
+        path = self.ws.keys.folder / "runs" / f"{run_id}{suffix}.mcp.json"
+        await asyncio.to_thread(write_claude_config, path, claude_config(grants, others))
+        return replace(req, mcp=grants, mcp_config=path), path, extra
+
+    async def _spawn_with(
+        self,
+        app: App,
+        req: RunRequest,
+        settings: Settings,
+        run_id: int,
+        task: Task | None,
+        suffix: str,
+        extra_env: dict[str, str],
+    ) -> Outcome:
         argv = command(req)
         exe = shutil.which(argv[0]) or argv[0]
         if not Path(exe).exists():
             return Outcome(False, "", "", None, f"provider command not found: {argv[0]}")
         self.ws.runs_dir.mkdir(parents=True, exist_ok=True)
         base = self.ws.runs_dir / str(run_id)
-        suffix = "" if attempt == 1 else f".{attempt}"
         Path(f"{base}{suffix}.prompt.md").write_text(req.prompt)
         tail = self.tails.setdefault(run_id, deque(maxlen=TAIL))
         stderr: deque[str] = deque(maxlen=40)
@@ -540,12 +593,23 @@ class Engine:
             task.id if task else None,
             req.thread,
         )
+        env = self._env(req, run_id, task, settings.pass_env, token) | extra_env
+        # Every token this run holds: no line Bench records or shows may carry one.
+        given = vault.env_for(self.ws, req.agent)
+        redact = Redactor.of(
+            *[g.token for g in req.mcp],
+            *given.values(),
+            *extra_env.values(),
+            *(self.accounts.known_tokens() if self.accounts is not None else []),
+        )
+        if given:
+            await self.db.write(data.mark_secret_uses, sorted(given), req.agent.name)
         try:
             proc = await asyncio.create_subprocess_exec(
                 exe,
                 *argv[1:],
                 cwd=req.cwd,
-                env=self._env(req, run_id, task, settings.pass_env, token),
+                env=env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -561,10 +625,10 @@ class Engine:
         state = RunState()
 
         def show(line: str) -> None:
-            self._show(run_id, tail, line)
+            self._show(run_id, tail, redact(line))
 
         def record(line: str) -> None:
-            raw.write(line.rstrip("\n") + "\n")
+            raw.write(redact(line.rstrip("\n")) + "\n")
 
         async def talk() -> None:
             nonlocal state
@@ -574,7 +638,7 @@ class Engine:
         async def read_err() -> None:
             assert proc.stderr is not None
             async for line_b in proc.stderr:
-                stderr.append(line_b.decode(errors="replace").rstrip())
+                stderr.append(redact(line_b.decode(errors="replace").rstrip()))
 
         reader = asyncio.gather(talk(), read_err(), proc.wait())
         shutdown = app.shutdown
@@ -603,6 +667,8 @@ class Engine:
                 log.write("\n".join(tail) + "\n")
             tail.clear()  # a second attempt adds only its own lines
         code = proc.returncode
+        state.final = redact(state.final)
+        state.errors = [redact(e) for e in state.errors]
         answer = state.answer()
         spent = {"cost": state.cost, "tokens": state.tokens, "turns": state.turns}
         stopped = run_id in self.stopped
@@ -1164,10 +1230,11 @@ class Engine:
     async def graph(self) -> float:
         """Poll Microsoft Graph: it writes what it finds into drop/."""
         settings = self.ws.settings()
-        if not settings.graph.enabled or not (self.ws.state / "graph.json").exists():
+        client = GraphClient(self.ws, settings.graph)
+        if not settings.graph.enabled or await asyncio.to_thread(client.stored) is None:
             return settings.graph.every
         try:
-            lines = await asyncio.to_thread(GraphClient(self.ws, settings.graph).poll)
+            lines = await asyncio.to_thread(client.poll)
             error = next((x for x in lines if ": " in x and "wrote" not in x), "")
         except (GraphError, OSError, ValueError) as e:
             lines, error = [f"failed: {e}"], str(e)

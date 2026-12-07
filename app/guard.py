@@ -13,6 +13,12 @@ Two locks, both on every request:
 
 The JSON API keeps its own lock (a bearer token), so `/api` needs no cookie, only the right
 host. Static files carry no data and need neither.
+
+`/oauth/callback` needs the right host but no cookie: the browser comes back to it from the
+sign-in site, and a browser does not send a SameSite=Strict cookie on that cross-site
+redirect. Its lock is the `state` value instead: Bench made it for a sign-in that a signed-in
+page (or your owner token) started, it is good for ten minutes, and it works once
+(`app/accounts.py`). A wrong or old state changes nothing.
 """
 
 import hashlib
@@ -30,6 +36,7 @@ from app.workspace import Workspace
 
 LOCAL = ("127.0.0.1", "localhost", "::1")
 OPEN = "/open"
+CALLBACK = "/oauth/callback"
 PUBLIC = ("/static/", "/fonts/", "/favicon")
 SESSION_DAYS = 30
 OPEN_KEY_SECONDS = 120
@@ -110,7 +117,7 @@ def guard(ws: Workspace, db: LiteWriter, port: int | str) -> Callable[[Handler],
                 return
             path = c.req.path
             if (
-                path == OPEN
+                path in (OPEN, CALLBACK)
                 or path.startswith(PUBLIC)
                 or path == "/api"
                 or path.startswith("/api/")

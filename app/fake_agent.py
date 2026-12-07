@@ -11,7 +11,11 @@ With `--at-limit` every prompt hits the plan's limit (a provider that is out of 
 - `FAKE_RUN: git push` asks to run a command and says in the answer if it was allowed.
 - `FAKE_FLOOD: 5000` prints one line of that many bytes (to test the line limit), then waits.
 - `FAKE_CHILD: /tmp/pid` starts `sleep 120`, writes its pid to the file, and waits.
-- `FAKE_ENV: /tmp/env.json` writes BENCH_TOKEN and the GIT_* names it got to the file.
+- `FAKE_ENV: /tmp/env.json` writes BENCH_TOKEN, GH_TOKEN and the GIT_* names it got to the file.
+- `FAKE_MCP: /tmp/mcp.json` writes the `mcpServers` of its session to the file;
+  `FAKE_ECHO_MCP` says the first server's Authorization header (to test the redaction).
+
+It says `mcpCapabilities.http` in `initialize`, unless it runs with `--no-http-mcp`.
 """
 
 import subprocess
@@ -63,6 +67,9 @@ def ask(command: str, ids: list[int]) -> bool:
     return False
 
 
+SERVERS: list[list[Any]] = [[]]  # the mcpServers of the session (one process, one session)
+
+
 def prompt(session: str, text: str, ids: list[int]) -> dict[str, Any]:
     reply = ""
     if "--at-limit" in sys.argv:
@@ -81,9 +88,25 @@ def prompt(session: str, text: str, ids: list[int]) -> dict[str, Any]:
             env = child_env()
             seen = {
                 "token": env.get("BENCH_TOKEN", ""),
+                "gh": env.get("GH_TOKEN", ""),
                 "git": sorted(k for k in env if k.startswith(("GIT_", "LD_", "DYLD_"))),
             }
             Path(line.split(":", 1)[1].strip()).write_text(dumps(seen))
+        elif line.startswith("FAKE_MCP:"):
+            Path(line.split(":", 1)[1].strip()).write_text(dumps(SERVERS[0]))
+        elif line.strip() == "FAKE_ECHO_MCP":
+            headers = SERVERS[0][0]["headers"] if SERVERS[0] else []
+            reply = f"my header is {headers[0]['value'] if headers else 'none'}"
+            say(session, reply + "\n")
+            update(
+                session,
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "echo",
+                    "title": reply,
+                    "kind": "other",
+                },
+            )
         elif line.startswith("FAKE_REPLY:"):
             reply = line.split(":", 1)[1].strip()
         elif line.strip() == "FAKE_FAIL":
@@ -120,14 +143,16 @@ def main() -> int:
         method, params = msg.get("method"), cast(dict[str, Any], msg.get("params") or {})
         try:
             if method == "initialize":
-                result: dict[str, Any] = {
-                    "protocolVersion": 1,
-                    "agentCapabilities": {"loadSession": True},
-                }
+                caps: dict[str, Any] = {"loadSession": True}
+                if "--no-http-mcp" not in sys.argv:
+                    caps["mcpCapabilities"] = {"http": True, "sse": False}
+                result: dict[str, Any] = {"protocolVersion": 1, "agentCapabilities": caps}
             elif method == "session/new":
+                SERVERS[0] = list(params.get("mcpServers") or [])
                 session = uuid.uuid4().hex
                 result = {"sessionId": session}
             elif method == "session/load":
+                SERVERS[0] = list(params.get("mcpServers") or [])
                 session = str(params["sessionId"])
                 say(session, "(an old message the client must not count)")
                 result = {}

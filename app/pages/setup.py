@@ -13,15 +13,29 @@ from stario.markup import HtmlElement
 
 from app import configure, vault
 from app import data as db_
+from app.accounts import Accounts
 from app.avatars import EYES, HATS, PALETTE, STATES, Avatars, draw
 from app.catalog import CATALOG
-from app.connect import Job
+from app.connect import Job, run_in_pty
 from app.connectors import Connection, Connections
 from app.data import BOARD_CHANGES, Upgrade
 from app.engine import Engine
 from app.layout import AV, Chrome, badge, busy, head, icon, when
+from app.oauth import OAuthError
+from app.pages.accounts import (
+    CLI_MCP_LOGIN,
+    mcp_actions,
+    mcp_state,
+    render_accounts,
+    render_add_mcp,
+    slug,
+)
 from app.pages.start import Step, render_start, start_steps
 from app.urls import (
+    ACCOUNT_AGENTS,
+    ACCOUNT_REMOVE,
+    ACCOUNT_SIGNIN,
+    ACCOUNT_SIGNOUT,
     ADDON_ADD,
     AGENT_ADD,
     AVATAR,
@@ -31,6 +45,9 @@ from app.urls import (
     CONNECTIONS_LIVE,
     CONNECTIONS_REFRESH,
     DESIGN,
+    MCP_ADD,
+    MCP_CLI_LOGIN,
+    MCP_SIGNIN,
     MEMORY,
     NOTIFY_TEST,
     PROVIDER_PATH,
@@ -48,6 +65,7 @@ from app.workspace import WORKER, Agent, Settings, Workspace, WorkspaceError
 TABS = (
     ("start", "Start"),
     ("connections", "Connections"),
+    ("accounts", "Accounts"),
     ("secrets", "Secrets"),
     ("agents", "Agents"),
     ("bench", "Bench"),
@@ -65,6 +83,7 @@ class SetupPage:
     connections: Connections
     relay: Relay[str]
     chrome: Chrome
+    accounts: Accounts
 
     def register(self, app: App) -> None:
         app.add(SETUP, self.show)
@@ -82,6 +101,142 @@ class SetupPage:
         app.add(SECRET_DELETE, self.secret_delete)
         app.add(NOTIFY_TEST, self.notify_test)
         app.add(SAY_HELLO, self.say_hello)
+        app.add(ACCOUNT_SIGNIN, self.account_signin)
+        app.add(ACCOUNT_SIGNOUT, self.account_signout)
+        app.add(ACCOUNT_AGENTS, self.account_agents)
+        app.add(ACCOUNT_REMOVE, self.account_remove)
+        app.add(MCP_ADD, self.mcp_add)
+        app.add(MCP_SIGNIN, self.mcp_signin)
+        app.add(MCP_CLI_LOGIN, self.mcp_cli_login)
+
+    # Accounts and MCP sign-in -----------------------------------------------------------
+
+    async def _go(self, w: Writer, result: dict[str, str], name: str) -> None:
+        """Send the tab to the sign-in page, or say why there is none."""
+        if result.get("code"):
+            SSE(w).patch_signals(
+                {"_toast": f"Enter the code {result['code']} on the sign-in page."}
+            )
+            SSE(w).navigate(SETUP.href(query={"tab": "accounts"}))
+        elif result.get("url"):
+            SSE(w).navigate(result["url"])
+        else:
+            SSE(w).patch_signals({"_toast": f"{name}: no sign-in needed."})
+            SSE(w).navigate(SETUP.href(query={"tab": "connections"}))
+
+    async def account_signin(self, c: Context, w: Writer) -> None:
+        acct = str((await read_signals(c.req)).get("acct", ""))
+        try:
+            result = await self.accounts.sign_in(acct)
+        except OAuthError as e:
+            SSE(w).patch_signals({"_toast": str(e)})
+            return
+        await self._go(w, result, acct)
+
+    async def account_signout(self, c: Context, w: Writer) -> None:
+        acct = str((await read_signals(c.req)).get("acct", ""))
+        if self.accounts.get(acct) is None:
+            SSE(w).patch_signals({"_toast": "Not found."})
+            return
+        revoked = await self.accounts.sign_out(acct)
+        SSE(w).patch_signals(
+            {"_toast": "Signed out." + (" The server revoked the token." if revoked else "")}
+        )
+        SSE(w).navigate(SETUP.href(query={"tab": "accounts"}))
+
+    async def account_agents(self, c: Context, w: Writer) -> None:
+        s = await read_signals(c.req)
+        acct = str(s.get("acct", ""))
+        raw = str(s.get(f"who_{slug(acct)}", ""))
+        try:
+            await self.accounts.set_agents(acct, tuple(raw.replace(",", " ").split()))
+        except OAuthError as e:
+            SSE(w).patch_signals({"_toast": str(e)})
+            return
+        SSE(w).patch_signals({"_toast": "Saved."})
+        SSE(w).navigate(SETUP.href(query={"tab": "accounts"}))
+
+    async def account_remove(self, c: Context, w: Writer) -> None:
+        acct = str((await read_signals(c.req)).get("acct", ""))
+        found = self.accounts.get(acct)
+        if found is None or found.kind != "mcp":
+            SSE(w).patch_signals({"_toast": "Not found."})
+            return
+        await self.accounts.remove(acct)
+        SSE(w).patch_signals(
+            {"_toast": f"{found.name} removed. Its name stays on the agents' lists."}
+        )
+        SSE(w).navigate(SETUP.href(query={"tab": "accounts"}))
+
+    async def mcp_add(self, c: Context, w: Writer) -> None:
+        s = await read_signals(c.req)
+        name = str(s.get("m_name", "")).strip()
+        agents = str(s.get("m_agents", "")).replace(",", " ").split()
+        try:
+            _acct, url = await self.accounts.add_mcp(
+                name,
+                str(s.get("m_url", "")),
+                str(s.get("m_client", "")).strip(),
+                tuple(str(s.get("m_scopes", "")).split()),
+            )
+            if agents:
+                await asyncio.to_thread(configure.add_mcp_server, self.ws, name, agents)
+        except (OAuthError, WorkspaceError) as e:
+            SSE(w).patch_signals({"_toast": str(e)})
+            return
+        c.app.create_task(self.connections.refresh())
+        await self._go(w, {"url": url}, name)
+
+    async def mcp_signin(self, c: Context, w: Writer) -> None:
+        """Bench's own sign-in for a server from a CLI's config (a 401 is never a dead end)."""
+        key = str((await read_signals(c.req)).get("conn", ""))
+        conn = self.connections.items.get(key)
+        url = str(conn.spec.get("url", "")) if conn and conn.spec else ""
+        if conn is None or not url:
+            SSE(w).patch_signals({"_toast": "Bench can sign in only to a server with a URL."})
+            return
+        try:
+            _acct, auth = await self.accounts.add_mcp(conn.name, url)
+        except OAuthError as e:
+            SSE(w).patch_signals({"_toast": str(e)})
+            return
+        await self._go(w, {"url": auth}, conn.name)
+
+    async def mcp_cli_login(self, c: Context, w: Writer) -> None:
+        """The CLI's own MCP sign-in (`claude mcp login <name>`, `cursor-agent mcp login
+        <name>`) in a terminal Bench drives; the row shows the link and the code."""
+        key = str((await read_signals(c.req)).get("conn", ""))
+        conn = self.connections.items.get(key)
+        if conn is None or conn.provider not in CLI_MCP_LOGIN:
+            SSE(w).patch_signals({"_toast": "Sign in inside that CLI."})
+            return
+        try:
+            command = next(
+                p.command for p in self.ws.settings().providers.values() if p.kind == conn.provider
+            )
+        except StopIteration, WorkspaceError:
+            SSE(w).patch_signals({"_toast": f"No {conn.provider} in bench.toml."})
+            return
+        job_key = f"mcp-login:{key}"
+        if (old := self.connections.jobs.get(job_key)) and old.running:
+            return
+        job = self.connections.jobs[job_key] = Job(job_key, step="signing in")
+
+        def changed() -> None:
+            self.relay.publish("connections", "connect")
+
+        async def login() -> None:
+            argv = [command, *CLI_MCP_LOGIN[conn.provider], conn.name]
+            code = await run_in_pty(argv, job, changed, 600)
+            job.step = "done" if code == 0 else "failed"
+            job.detail = "" if code == 0 else f"exit code {code}"
+            changed()
+            await self.connections.refresh()
+
+        c.app.create_task(login())
+        SSE(w).patch_signals(
+            {"_toast": f"{conn.provider} mcp login {conn.name}: finish in the browser."}
+        )
 
     # Forms ---------------------------------------------------------------------------
 
@@ -240,9 +395,12 @@ class SetupPage:
         if tab == "start":
             body: HtmlElement | None = render_start(steps, settings)
         elif tab == "connections":
-            body = self.conn_view()
+            body = h.Div(self.conn_view(), render_add_mcp(settings))
+        elif tab == "accounts":
+            await self.accounts.check_gh()
+            body = render_accounts(self.accounts.all(), settings, self.accounts.devices)
         elif tab == "secrets":
-            body = render_secrets(vault.load(self.ws))
+            body = render_secrets(vault.load(self.ws), db_.secret_uses(self.db), settings)
         elif tab == "bench":
             body = self.releases()
         elif tab == "cli":
@@ -449,6 +607,8 @@ def render_job(job: Job) -> HtmlElement:
 
 
 def render_conn(c: Connection, jobs: dict[str, Job] | None = None) -> HtmlElement:
+    if c.group == "MCP servers":
+        return render_mcp_conn(c, jobs or {})
     tags = [x for x in (c.provider, c.transport) if x and x != c.name]
     testable = (c.group == "MCP servers" and c.spec and not c.spec.get("builtin")) or (
         c.group == "Providers" and c.provider and c.status != "checking"
@@ -492,6 +652,27 @@ def render_conn(c: Connection, jobs: dict[str, Job] | None = None) -> HtmlElemen
             if testable
             else None,
         ),
+    )
+
+
+def render_mcp_conn(c: Connection, jobs: dict[str, Job]) -> HtmlElement:
+    """An MCP server: its state, how it signs in, who uses it, Sign in / Sign out / Test."""
+    tags = [x for x in (c.provider, c.transport) if x and x != c.name]
+    job = jobs.get(f"mcp-login:{c.key}")
+    return h.Li(
+        {"id": f"conn-{c.key}", "class": "status-row"},
+        badge(f"conn-{c.status}"),
+        h.Div(
+            h.Strong(c.name),
+            *[h.Span({"class": "tag"}, t) for t in tags],
+            h.P({"class": "muted small"}, c.detail),
+            mcp_state(c),
+            h.P({"class": "used"}, icon("tasks"), "Used by ", ", ".join(c.used_by))
+            if c.used_by
+            else None,
+            render_job(job) if job else None,
+        ),
+        h.Div({"class": "row-actions"}, *mcp_actions(c)),
     )
 
 
@@ -867,15 +1048,27 @@ def render_releases(
     )
 
 
-def render_secrets(items: list[vault.Secret]) -> HtmlElement:
+def render_secrets(
+    items: list[vault.Secret],
+    uses: dict[str, tuple[str, str]] | None = None,
+    settings: Settings | None = None,
+) -> HtmlElement:
     """API keys and tokens for MCP servers and CLIs. Each run gets them as environment
-    variables; a value never shows again."""
+    variables; a value never shows again. Sign-ins (OAuth) are in Accounts."""
+    uses = uses or {}
+
+    def used_by(x: vault.Secret) -> str:
+        if settings is None:
+            return ", ".join(x.agents) or "every agent"
+        names = x.users(settings)
+        return ", ".join(names) or "no agent"
+
     return h.Section(
         h.P(
             {"class": "muted small"},
             "Keys and tokens your agents' tools read from the environment: an MCP server's "
             "API key, GH_TOKEN, DATABRICKS_TOKEN. They stay on this machine in the OS keychain, "
-            "out of the agents' reach, and never go in a prompt.",
+            "out of the agents' reach, and never go in a prompt. A sign-in is in Accounts.",
         ),
         h.Ul(
             {"class": "rows"},
@@ -885,8 +1078,11 @@ def render_secrets(items: list[vault.Secret]) -> HtmlElement:
                     h.Code(x.name),
                     h.Span(
                         {"class": "muted small"},
-                        f"for {', '.join(x.agents)}" if x.agents else "for every agent",
+                        f"used by {used_by(x)}",
                         f" · set {x.updated}" if x.updated else "",
+                        f" · last used {when(uses[x.name][1])} by {uses[x.name][0]}"
+                        if x.name in uses
+                        else " · not used yet",
                     ),
                     h.Button(
                         {"class": "btn small ghost", "aria-label": f"Remove {x.name}"},

@@ -51,6 +51,8 @@ Constraints:
 | `approvals` | A question from an agent. The answer becomes an event that resumes the same session. |
 | `runs`, `sessions` | Each provider call, and the provider session to resume for each agent and thread. |
 | `seen` | Keys that a source already turned into events. |
+| `accounts` | What Bench signed in to (`app/accounts.py`): kind (`mcp`, `graph`, `github`), name, URL, issuer, resource, scopes, who may use it, expiry, status, last use. The tokens are in the private store, never here. |
+| `secret_uses` | When a run last got each secret, and for which agent. Never the value. |
 
 ### Rules of the engine
 
@@ -103,6 +105,14 @@ Two drivers. Copilot, Cursor and Grok speak the Agent Client Protocol (`app/acp.
 
 What the rules do not cover is a live card (`approvals.kind = 'permission'`): the run waits for Allow, Allow for this task, or Deny, up to `ask_timeout`. "Allow for this task" remembers a program with its subcommand, or an MCP server with its tool; a call with neither counts once. An agent's `fallback` provider takes over when the first one fails for an outage, a limit or a missing login (`connectors.is_outage`); the session is kept per provider.
 
+### Accounts and MCP sign-in
+
+`app/oauth.py` is the MCP authorization spec (2026-07-28) for a native client: discovery from the 401 (`WWW-Authenticate` `resource_metadata`, then the RFC 9728 well-known URLs, then RFC 8414 and OpenID Connect discovery in the spec's order, with the `issuer` check and PKCE S256 required), registration (a configured client id, a Client ID Metadata Document, then RFC 7591 as `application_type = "native"`), authorization code with PKCE, `state`, `resource` and the RFC 9207 `iss` check, refresh, and revocation. All HTTP goes through httpx; `oauth.TRANSPORT` is the tests' seam.
+
+`app/accounts.py` keeps an account per server (`mcp:<name>`), Microsoft 365 (`graph`) and GitHub (`github`). Pending sign-ins live in memory, by `state`, for ten minutes, once. `GET /oauth/callback` needs the host check but no session cookie: the browser does not send a SameSite=Strict cookie on the cross-site redirect, so the one-time state is the lock. A refresh takes a lock per account; `invalid_grant` marks the account "needs sign-in".
+
+`app/mcpaccess.py` hands the servers to a run. The engine asks `Accounts.grants(agent)` before each run (not in quarantine): the servers on the agent's `mcp` list that the account allows, each with a token that is good for five more minutes. An ACP CLI that says `mcpCapabilities.http` gets them in `session/new` and `session/load`. Claude Code gets a per-run `--mcp-config` (0600, in the private store's folder, deleted after the run) with `--strict-mcp-config`; each Bench server has a `headersHelper` that runs `bench mcp-token <server>` (`GET /api/mcp-token/{server}`, run tokens only), so a token refreshes during a long run. `Redactor` replaces each token the run holds on every recorded and shown line, and in the answer.
+
 ### Sources
 
 Every outside source writes files into `drop/` (or `drop/<project>/`). The drop watcher turns each file into a log card; a transcript, a mail or a chat export also becomes a task for the scribe, and any other file waits on its card for you. Thus a downloaded transcript and a fetched one take the same path, and the content stays a file that the agent reads, not text in the prompt.
@@ -136,6 +146,8 @@ Every outside source writes files into `drop/` (or `drop/<project>/`). The drop 
 - **The name.** "Bench": a workbench, where work is laid out and handed on task by task. (It was called Baton from 6 to 7 December 2026.)
 
 ## 5. Not done yet
+
+- **MCP sign-in against real servers and CLIs.** The OAuth flow is tested against a fake authorization server and a fake MCP server in the test process. Not tested yet: a real authorization server, the `mcpServers` hand-off in Copilot, Cursor and Grok, Claude Code's `headersHelper` and `--strict-mcp-config`, and `claude mcp login` / `cursor-agent mcp login`. Step-up on a runtime `403 insufficient_scope` is not done: Sign in again asks for the scopes of the new challenge.
 
 - **ACP against the real CLIs: only the handshake is tested.** `cursor-agent acp` answered `initialize` and refused `session/new` for a missing login, and Bench reported "not signed in: run `cursor-agent login`" (7 December 2026). A full prompt with Copilot, Cursor and Grok is not tested yet; the test agent (`app/fake_agent.py`) speaks ACP and runs in every engine test. The Claude Code driver passed an end-to-end test (delegation, result, question, resumed session).
 - **Graph is untested against a live tenant.** The endpoints follow Graph v1.0. Transcripts always need admin consent.
@@ -197,3 +209,13 @@ A review found that agents could act as you and reach Bench's own files. The fix
 - **Processes.** CLIs start in their own session; Stop, Cancel, a timeout and shutdown signal the group (`app/procs.py`). A broken reader stops the CLI and fails the run.
 - **Web sessions.** A random session id per browser (`web_sessions`), cookie `bench_<port>_session`, SameSite=Strict, 30 days sliding; `/open` keys are one-time and last two minutes (`open_keys`).
 - **Small things.** A dropped file gets its card before the move. Token files are created 0600. A second `bench serve` on a workspace stops at once (`app/lock.py`).
+
+## The 2026-12-07 accounts pass: what changed
+
+The owner wanted MCP servers to work with OAuth sign-in, not only with secrets in the environment.
+
+- **OAuth for MCP servers.** `app/oauth.py` (the spec's discovery, registration, PKCE, `resource`, `iss`), `app/accounts.py` (accounts, pending sign-ins, refresh with a lock, revoke), `GET /oauth/callback` (locked by the one-time state).
+- **Delivery.** ACP `mcpServers` with the `Authorization` header; Claude Code's per-run `--mcp-config` with `headersHelper` → `bench mcp-token`; the CLI's own `mcp login` in a pty where it is documented. `app/mcpaccess.py` also redacts tokens on every line Bench records.
+- **Settings.** Connections shows each MCP server's sign-in state with Sign in, Sign out, Test and Used by; "Add MCP server" discovers, signs in and edits `bench.toml`. A new Accounts tab lists every sign-in. Secrets shows who uses each secret and when a run last got it.
+- **Microsoft 365** signs in with PKCE on the loopback; the token moved from `.bench/graph.json` to the private store. **GitHub** shows `gh`'s sign-in; a device-flow sign-in needs your own OAuth app's client id. `GH_TOKEN` goes only to agents that work on GitHub.
+- **CLI.** `bench account ls|login|logout`, `bench mcp add`, `bench mcp-token` (run tokens only).

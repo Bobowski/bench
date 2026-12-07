@@ -256,7 +256,15 @@ is on the symbol and the word. Add a new status to `STATUS` in
 ```python
 badge(t.status)  # ● Running, ✓ Done, ✕ Failed …
 badge("conn-error")  # ✕ Broken
+badge(
+    "acct-needs-sign-in"
+)  # ! Sign in (an account: acct-signed-in, acct-signed-out, acct-open, acct-cli, acct-api-key)
 ```
+
+An account row (Settings → Accounts, and the MCP rows in Connections) is a `.status-row`:
+the account badge, the name with a `.tag` for its kind, one muted detail line (signed in as,
+expiry, scopes), a `.used` line ("Used by …"), then the actions: Sign in (`.primary` only
+when an agent needs it and it is signed out), Sign out, Who (a `.popover` form), Test.
 
 ### Chip, tag, count, chip button
 

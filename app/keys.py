@@ -7,6 +7,9 @@ two values that give power over Bench in a private store instead:
 - else a 0600 file in a 0700 folder outside the workspace:
   `~/.local/state/bench/<hash of the workspace path>/<name>`.
 
+Accounts (app/accounts.py) keep their tokens and client registrations here too, one value per
+account (`account.<id>`).
+
 `migrate` moves an old `.bench/token` and `.bench/secrets.json` into the store once and deletes
 the old files.
 """
@@ -107,6 +110,14 @@ class Keys:
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.folder.chmod(0o700)
         write_private(self.folder / name, value)
+
+    def delete(self, name: str) -> None:
+        """Forget a value, in the keychain and in the file store."""
+        ring = self._keyring()
+        if ring is not None:
+            with contextlib.suppress(Exception):
+                ring.delete_password(self.service, name)  # type: ignore[attr-defined]
+        (self.folder / name).unlink(missing_ok=True)
 
     def migrate(self) -> None:
         """Move `.bench/token` and `.bench/secrets.json` into the store, once."""

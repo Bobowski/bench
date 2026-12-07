@@ -5,6 +5,7 @@ from stario import App, Relay, Span, serve
 from stario.http import same_origin, security_headers
 
 from app import lock, urls
+from app.accounts import Accounts
 from app.api import Api
 from app.avatars import Avatars
 from app.config import Config
@@ -15,6 +16,7 @@ from app.engine import Engine
 from app.guard import guard, open_page
 from app.layout import ASSETS, FONT_FILES, Chrome
 from app.notify import Notifier
+from app.pages.accounts import CallbackPage
 from app.pages.branches import BranchesPage
 from app.pages.chat import ChatPage, LogPage, Talk
 from app.pages.design import DesignPage
@@ -36,7 +38,9 @@ async def bootstrap(app: App, span: Span):
     try:
         async with LiteWriter(config.db_path, schema=schema, claim=30) as db:
             relay: Relay[str] = Relay()
-            connections = Connections(ws, relay)
+            accounts = Accounts(ws, db, config.url, relay)
+            accounts.start(app)
+            connections = Connections(ws, relay, accounts=accounts)
             engine = Engine(
                 ws,
                 db,
@@ -44,6 +48,7 @@ async def bootstrap(app: App, span: Span):
                 config.url,
                 release=config.bench_release,
                 connections=connections,
+                accounts=accounts,
                 notifier=Notifier(ws) if config.bench_engine else None,
                 db_path=config.db_path,
             )
@@ -62,7 +67,8 @@ async def bootstrap(app: App, span: Span):
 
             avatars = Avatars(ws.home, describe)
             chrome = Chrome(db, connections, avatars, ws)
-            Api(ws, db, engine, config.bench_supervised, connections).register(app)
+            Api(ws, db, engine, config.bench_supervised, connections, accounts).register(app)
+            CallbackPage(accounts).register(app)
             talk = Talk(ws, db, engine, chrome, Dictation(ws))
             LogPage(talk).register(app)
             ChatPage(talk).register(app)
@@ -74,9 +80,9 @@ async def bootstrap(app: App, span: Span):
             OutputPage(ws, db, chrome).register(app)
             SearchPage(ws, db, chrome).register(app)
             DesignPage(chrome).register(app)
-            SetupPage(ws, db, engine, config.bench_supervised, connections, relay, chrome).register(
-                app
-            )
+            SetupPage(
+                ws, db, engine, config.bench_supervised, connections, relay, chrome, accounts
+            ).register(app)
             if config.bench_engine:
                 engine.start(app)
                 connections.start(app)

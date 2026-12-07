@@ -3,11 +3,14 @@
 Four groups:
 
 - Providers: the agent CLIs in bench.toml. Installed? Which version? Signed in?
-- MCP servers: from each provider's own config (Copilot `~/.copilot/mcp-config.json` and its
-  built-in servers, Cursor `~/.cursor/mcp.json`, Claude Code `~/.claude.json`). Where the CLI can
-  check health itself (`claude mcp list`, `cursor-agent mcp list`), Bench shows its answer. The
-  Test button runs Bench's own MCP handshake (initialize, then tools/list). An MCP server that an
-  agent names in `mcp` but its provider does not have is an error.
+- MCP servers: the ones Bench signs in to (accounts of kind `mcp`, `app/accounts.py`), shown
+  even before a provider is set up, and the ones in each provider's own config (Copilot
+  `~/.copilot/mcp-config.json` and its built-in servers, Cursor `~/.cursor/mcp.json`, Claude
+  Code `~/.claude.json`). Where the CLI can check health itself (`claude mcp list`,
+  `cursor-agent mcp list`), Bench shows its answer. The Test button runs Bench's own MCP
+  handshake (initialize, then tools/list), with Bench's token when Bench signed in. A server
+  that answers 401 gets Sign in. An MCP server that an agent names in `mcp` but neither its
+  provider nor Bench has is an error.
 - Tools: the CLIs in the agents' `shell` lists that sign in somewhere (gh, databricks, fab, az).
 - Sources: the drop folder and Microsoft Graph.
 
@@ -28,6 +31,7 @@ from typing import Any, cast
 from stario import App, Relay
 from stario.json import dumps, loads
 
+from app.accounts import Account, Accounts
 from app.catalog import CATALOG
 from app.connect import Job
 from app.connect import connect as connect_cli
@@ -157,6 +161,9 @@ class Connection:
     transport: str = ""  # stdio | http | built in
     spec: dict[str, Any] = field(default_factory=dict)  # how to start or reach an MCP server
     checked: str = ""
+    # MCP sign-in: signed-in | needs-sign-in | signed-out | open | api-key | cli | ''
+    auth: str = ""
+    account: str = ""  # the account id when Bench signs in to this server
 
 
 async def run(argv: list[str], timeout: float = 20, cwd: Path | None = None) -> tuple[int, str]:
@@ -361,12 +368,50 @@ def _probe_http(url: str, init: dict[str, Any], headers: dict[str, str]) -> tupl
             body = r.read(20000).decode(errors="replace")
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
-            return "warn", f"needs sign-in ({e.code}): the provider signs in for itself"
+            return "warn", f"needs sign-in ({e.code})"
         return "error", f"HTTP {e.code}"
     except (urllib.error.URLError, OSError) as e:
         return "error", f"unreachable: {getattr(e, 'reason', e)}"
     m = re.search(r'"serverInfo"\s*:\s*\{[^}]*"name"\s*:\s*"([^"]+)"', body)
     return "ok", f"answered initialize{': ' + m[1] if m else ''}"
+
+
+def account_line(a: Account) -> tuple[str, str]:
+    """(status, detail) of an account, as a connection row says it."""
+    if a.status == "signed-in":
+        parts = [f"Signed in as {a.who}" if a.who else "Signed in"]
+        if a.expires:
+            parts.append(f"expires {a.expires[:16]} UTC")
+        if a.scopes:
+            parts.append("scopes " + " ".join(a.scopes))
+        if a.detail:
+            parts.append(a.detail)
+        return "ok", " · ".join(parts)
+    if a.status == "open":
+        return "ok", "No sign-in needed"
+    if a.status == "needs-sign-in":
+        return "warn", "Needs sign-in" + (f": {a.detail}" if a.detail else "")
+    return "off", "Signed out" + (f": {a.detail}" if a.detail else "")
+
+
+def cli_auth(spec: dict[str, Any], status: str, detail: str) -> str:
+    """How a server in a CLI's own config signs in: an API key in its headers or env, the
+    CLI's own OAuth, or a 401 that wants a sign-in."""
+    headers = cast(dict[str, object], spec.get("headers") or {})
+    env = cast(dict[str, object], spec.get("env") or {})
+    if any(k.lower() == "authorization" for k in headers) or any(
+        SECRETISH.search(k) for k in [*headers, *env]
+    ):
+        return "api-key"
+    low = detail.lower()
+    if "needs auth" in low or "needs sign-in" in low or "401" in low:
+        return "needs-sign-in"
+    if spec.get("url") or spec.get("builtin"):
+        return "cli"
+    return ""
+
+
+SECRETISH = re.compile(r"(TOKEN|KEY|SECRET|PASSWORD|AUTH)", re.I)
 
 
 @dataclass(slots=True)
@@ -384,6 +429,7 @@ class Connections:
     smoking: set[str] = field(default_factory=set)
     auto_smoke: bool = True  # test a provider with a real prompt the first time it is used
     jobs: dict[str, Job] = field(default_factory=dict)  # Connect: install, sign in, test
+    accounts: Accounts | None = None  # Bench's own MCP sign-ins
 
     async def connect(self, kind: str) -> None:
         """Install (when missing), add, sign in and test one agent CLI; the page follows."""
@@ -485,9 +531,20 @@ class Connections:
         order = {g: i for i, g in enumerate(GROUPS)}
         rank = {"error": 0, "warn": 1, "checking": 2, "unknown": 3, "ok": 4, "off": 5}
         return sorted(
-            self.items.values(),
+            [self._fresh(c) for c in self.items.values()],
             key=lambda c: (order.get(c.group, 9), rank.get(c.status, 9), c.name),
         )
+
+    def _fresh(self, c: Connection) -> Connection:
+        """A Bench-managed server row with its account as it is now: a sign-in shows at once,
+        not at the next check."""
+        if self.accounts is None or not c.key.startswith("mcp:bench:") or c.status == "checking":
+            return c
+        acct = next((a for a in self.accounts.mcp_accounts() if a.id == c.account), None)
+        if acct is None or acct.status == c.auth:
+            return c
+        status, detail = account_line(acct)
+        return replace(c, status=status, detail=detail, auth=acct.status)
 
     def counts(self) -> dict[str, int]:
         """Statuses that matter: what an agent uses, the sources, dictation. A broken MCP server
@@ -583,12 +640,23 @@ class Connections:
             return conn
         self.items[key] = replace(conn, status="checking", detail="testing…")
         self.relay.publish("connections", "checking")
-        status, detail = await probe_mcp(conn.spec)
+        spec = conn.spec
+        if conn.account and self.accounts is not None:
+            token = await self.accounts.token(conn.account)
+            if token:
+                headers = {**cast(dict[str, str], spec.get("headers", {}))}
+                headers["Authorization"] = f"Bearer {token}"
+                spec = {**spec, "headers": headers}
+        status, detail = await probe_mcp(spec)
+        auth = conn.auth
+        if detail.startswith("needs sign-in") and spec.get("url"):
+            auth = "needs-sign-in"
         self.items[key] = replace(
             conn,
             status=status,
             detail=f"Bench test: {detail}",
             checked=datetime.now().strftime("%Y-%m-%d %H:%M"),
+            auth=auth,
         )
         self.relay.publish("connections", "done")
         return self.items[key]
@@ -664,8 +732,33 @@ class Connections:
         ]
         return rows
 
+    def _managed(self, s: Settings) -> list[Connection]:
+        """The MCP servers Bench signs in to: one row each, with or without a provider."""
+        if self.accounts is None:
+            return []
+        rows: list[Connection] = []
+        for a in self.accounts.mcp_accounts():
+            status, detail = account_line(a)
+            rows.append(
+                Connection(
+                    f"mcp:bench:{a.name}",
+                    "MCP servers",
+                    a.name,
+                    status,
+                    detail,
+                    a.users(s),
+                    "bench",
+                    "http",
+                    {"url": a.url},
+                    auth=a.status,
+                    account=a.id,
+                )
+            )
+        return rows
+
     async def _mcp(self, s: Settings) -> list[Connection]:
-        out: list[Connection] = []
+        out: list[Connection] = self._managed(s)
+        managed = {c.name for c in out}
         kinds: dict[str, list[str]] = {}
         for p in s.providers.values():
             kinds.setdefault(p.kind, []).append(p.name)
@@ -701,6 +794,8 @@ class Connections:
                 else:
                     status, detail = "unknown", "configured; press Test to check it"
                 transport = "built in" if spec.get("builtin") else _transport(spec) if spec else "?"
+                if server in managed:
+                    detail = f"Bench signs in for the agents; {kind}'s own entry: {detail}"
                 out.append(
                     Connection(
                         f"mcp:{kind}:{server}",
@@ -712,6 +807,8 @@ class Connections:
                         kind,
                         transport,
                         spec,
+                        auth=cli_auth(spec, status, detail),
+                        account=f"mcp:{server}" if server in managed else "",
                     )
                 )
             # an agent that names a server its provider does not have
@@ -719,7 +816,7 @@ class Connections:
                 if a.provider not in names:
                     continue
                 for server in a.mcp:
-                    if server not in configured and server not in listed:
+                    if server not in configured and server not in listed and server not in managed:
                         out.append(
                             Connection(
                                 f"missing:{a.name}:{server}",
@@ -790,15 +887,17 @@ class Connections:
             (s.drop.agent,),
         )
         g = s.graph
-        token = self.ws.state / "graph.json"
+        from app.graph import GraphClient
+
+        token = await asyncio.to_thread(GraphClient(self.ws, g).stored) if g.enabled else None
         if not g.enabled:
             g_status, g_detail = "off", "off in bench.toml"
-        elif not token.exists():
-            g_status, g_detail = "warn", "not signed in: run `bench graph login`"
+        elif token is None:
+            g_status, g_detail = "warn", "not signed in: Settings → Accounts → Sign in"
         elif self.graph_error:
             g_status, g_detail = "error", self.graph_error[:300]
         else:
-            left = float(_read_json(token).get("expires_at", 0)) - time.time()
+            left = token.expires_at - time.time()
             what = ", ".join(
                 x
                 for x, on in (("transcripts", g.transcripts), ("chats", g.chats), ("mail", g.mail))

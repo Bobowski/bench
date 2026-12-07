@@ -155,3 +155,26 @@ def set_provider_command(ws: Workspace, provider: str, command: str) -> None:
     if provider not in ws.settings().providers:
         raise WorkspaceError(f"No provider {provider!r}.")
     _edit(ws, lambda t: tomledit.set_key(t, f"providers.{provider}", "command", command))
+
+
+def add_mcp_server(ws: Workspace, server: str, agents: list[str]) -> list[str]:
+    """Put an MCP server on these agents' `mcp` lists (bench.toml). Returns the agents that
+    got it now; an agent that has it already is left as it is."""
+    settings = ws.settings()
+    added: list[str] = []
+    text = ws.toml.read_text()
+    for name in agents:
+        agent = settings.agents.get(name)
+        if agent is None:
+            raise WorkspaceError(f"no agent {name}")
+        if server in agent.mcp:
+            continue
+        table = "worker" if agent.worker else f"agents.{name}"
+        if not tomledit.has_table(text, table):
+            text = tomledit.add_table(text, table, {"mcp": [server]})
+        else:
+            text = tomledit.set_key(text, table, "mcp", [*agent.mcp, server])
+        added.append(name)
+    if added:
+        tomledit.write(ws.toml, text)
+    return added

@@ -143,6 +143,22 @@ class GraphSource:
 
 
 @dataclass(frozen=True, slots=True)
+class AccountSettings:
+    """Sign-in settings (`[accounts]`, app/accounts.py).
+
+    `client_metadata_url`: an HTTPS URL where you host Bench's Client ID Metadata Document (Bench
+    on 127.0.0.1 cannot serve one); empty: dynamic registration. `github_client_id`: the client
+    id of your own GitHub OAuth app (`[accounts.github] client_id`), for the device flow; Bench
+    has no registered app of its own. `mcp`: a pre-registered client id (and scopes) per MCP
+    server, `[accounts.mcp.<name>] client_id = "..."`.
+    """
+
+    client_metadata_url: str = ""
+    github_client_id: str = ""
+    mcp: dict[str, dict[str, str]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
 class SelfSettings:
     """How Bench changes itself: where its source is, and how a new release is checked."""
 
@@ -175,6 +191,7 @@ class Settings:
     pass_env: tuple[str, ...] = PASS_ENV  # secret-looking env vars agents still get
     notify: NotifySettings = field(default_factory=NotifySettings)
     self_: SelfSettings = field(default_factory=SelfSettings)
+    accounts: AccountSettings = field(default_factory=AccountSettings)
 
     @property
     def projects(self) -> dict[str, Project]:
@@ -305,6 +322,7 @@ def _parse_settings(raw: dict[str, Any]) -> Settings:
         max_retries=max(1, int(base.get("max_retries", 3))),
         ask_timeout=parse_duration(str(base.get("ask_timeout", "15m"))),
         self_=_self_settings(_table(raw, "self")),
+        accounts=_account_settings(_table(raw, "accounts")),
         providers=providers,
         agents=agents,
         drop=drop,
@@ -390,6 +408,24 @@ def _repo_mode(value: object, name: str) -> str:
     if mode not in ("worktree", "lock", "shared"):
         raise WorkspaceError(f"agents.{name}.repo must be worktree, lock or shared")
     return mode
+
+
+def _account_settings(raw: dict[str, Any]) -> AccountSettings:
+    gh = _table(raw, "github")
+    servers: dict[str, dict[str, str]] = {}
+    for name, value in _table(raw, "mcp").items():
+        if not isinstance(value, dict):
+            raise WorkspaceError(f"[accounts.mcp.{name}] must be a table")
+        v = cast(dict[str, Any], value)
+        scopes = _strs(v.get("scopes", []), f"accounts.mcp.{name}.scopes")
+        servers[name] = {
+            "client_id": str(v.get("client_id", "")),
+            "scopes": " ".join(scopes),
+        }
+    url = str(raw.get("client_metadata_url", ""))
+    if url and not url.startswith("https://"):
+        raise WorkspaceError("accounts.client_metadata_url must be an https:// URL")
+    return AccountSettings(url, str(gh.get("client_id", "")), servers)
 
 
 def _self_settings(raw: dict[str, Any]) -> SelfSettings:

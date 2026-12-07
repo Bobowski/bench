@@ -156,6 +156,22 @@ def schema(tx: Tx) -> None:
     tx.execute(
         "CREATE TABLE IF NOT EXISTS open_keys (hash TEXT PRIMARY KEY, expires TEXT NOT NULL)"
     )
+    # Accounts (app/accounts.py): what Bench signed in to. The tokens are in the private
+    # store, keyed by the id; this table holds only what the pages show.
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, kind TEXT NOT NULL,"
+        " name TEXT NOT NULL, url TEXT NOT NULL DEFAULT '', issuer TEXT NOT NULL DEFAULT '',"
+        " resource TEXT NOT NULL DEFAULT '', scopes TEXT NOT NULL DEFAULT '',"
+        " agents TEXT NOT NULL DEFAULT '[]', who TEXT NOT NULL DEFAULT '',"
+        " expires TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'signed-out',"
+        " detail TEXT NOT NULL DEFAULT '', last_used TEXT NOT NULL DEFAULT '',"
+        " updated TEXT NOT NULL DEFAULT (datetime('now')))"
+    )
+    # When a run last got each secret (Settings → Secrets shows it); never the value.
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS secret_uses (name TEXT PRIMARY KEY, agent TEXT NOT NULL,"
+        " used TEXT NOT NULL DEFAULT (datetime('now')))"
+    )
 
 
 _PROJECT_OF_THREAD = (
@@ -1829,3 +1845,22 @@ def use_open_key(tx: Tx, digest: str) -> bool:
         h=digest,
     )
     return bool(found)
+
+
+# Secrets: when a run last got each one ---------------------------------------------------
+
+
+def mark_secret_uses(tx: Tx, names: list[str], agent: str) -> None:
+    for name in names:
+        tx.execute(
+            "INSERT INTO secret_uses (name, agent, used) VALUES (:n, :a, datetime('now'))"
+            " ON CONFLICT(name) DO UPDATE SET agent = excluded.agent, used = excluded.used",
+            n=name,
+            a=agent,
+        )
+
+
+def secret_uses(db: LiteWriter) -> dict[str, tuple[str, str]]:
+    """name: (the agent of the last run that got it, when)."""
+    rows = db.query("SELECT name, agent, used FROM secret_uses", tuple)
+    return {r[0]: (r[1], r[2]) for r in rows}

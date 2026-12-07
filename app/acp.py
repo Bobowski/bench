@@ -2,6 +2,9 @@
 and stdout of an agent CLI (https://agentclientprotocol.com).
 
 One run is: `initialize`, `session/load` (resume) or `session/new`, then one `session/prompt`.
+The MCP servers Bench signed in to (`RunRequest.mcp`) go in `mcpServers` of `session/new` and
+`session/load`, with their `Authorization` header, when the agent's `initialize` says
+`mcpCapabilities.http`; otherwise none go, and the live log says the CLI must sign in itself.
 While the prompt runs the agent sends `session/update` notifications (text, tool calls, plans)
 and asks `session/request_permission` before a tool call; `Hooks.permit` answers. Bench offers
 no file system and no terminal to the agent: it uses its own tools in its working folder.
@@ -16,6 +19,7 @@ from typing import Any, cast
 from stario.json import dumps, loads
 
 from app import procs
+from app.mcpaccess import acp_servers
 from app.providers import MODEL_FLAG, RunRequest, RunState
 
 PROTOCOL = 1
@@ -58,6 +62,7 @@ class Client:
     next_id: int = 0
     pending: dict[int, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     replaying: bool = False  # session/load replays the old conversation: not this run's
+    servers: list[dict[str, Any]] = field(default_factory=list)  # mcpServers for the session
     segments: list[str] = field(default_factory=lambda: [""])  # text between tool calls
     cost: float | None = None
 
@@ -159,7 +164,7 @@ class Client:
     async def new_session(self, req: RunRequest, auth: list[dict[str, Any]]) -> dict[str, Any]:
         """A new session. A CLI that wants a login gets one try with its stored login (the
         `authenticate` call); a CLI that would open a browser for it fails fast instead."""
-        params = {"cwd": str(req.cwd), "mcpServers": []}
+        params = {"cwd": str(req.cwd), "mcpServers": self.servers}
         try:
             return await self.call("session/new", params)
         except AcpError as e:
@@ -226,11 +231,16 @@ async def _converse(client: Client, req: RunRequest, hooks: Hooks, state: RunSta
         )
         caps = _d(init.get("agentCapabilities"))
         auth = [_d(m) for m in cast(list[object], init.get("authMethods") or [])]
+        client.servers = mcp_servers(req, caps, hooks)
         session = ""
         if req.session_id and caps.get("loadSession"):
             client.replaying = True
             try:
-                params = {"sessionId": req.session_id, "cwd": str(req.cwd), "mcpServers": []}
+                params = {
+                    "sessionId": req.session_id,
+                    "cwd": str(req.cwd),
+                    "mcpServers": client.servers,
+                }
                 await asyncio.wait_for(client.call("session/load", params), HANDSHAKE)
                 session = req.session_id
             except (AcpError, TimeoutError) as e:
@@ -259,6 +269,17 @@ async def _converse(client: Client, req: RunRequest, hooks: Hooks, state: RunSta
         state.errors.append("the agent did not answer the handshake (is it signed in?)")
     except AcpError as e:
         state.errors.append(str(e))
+
+
+def mcp_servers(req: RunRequest, caps: dict[str, Any], hooks: Hooks) -> list[dict[str, Any]]:
+    """The run's Bench-managed MCP servers, when the agent takes HTTP MCP servers."""
+    if not req.mcp:
+        return []
+    if _d(caps.get("mcpCapabilities")).get("http") is True:
+        return acp_servers(req.mcp)
+    names = ", ".join(g.name for g in req.mcp)
+    hooks.show(f"this CLI takes no HTTP MCP servers from Bench ({names}): sign in inside the CLI")
+    return []
 
 
 async def _close(proc: asyncio.subprocess.Process) -> None:

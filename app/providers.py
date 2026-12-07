@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 from stario.json import loads
 
+from app.mcpaccess import McpGrant
 from app.workspace import Agent, Provider
 
 ACP_KINDS = ("copilot", "cursor", "grok", "fake")
@@ -46,6 +47,8 @@ class RunRequest:
     extra_dirs: tuple[Path, ...] = ()
     thread: str = ""  # where the run answers: a chat, your log, a task
     scope: Scope = field(default_factory=lambda: Scope())
+    mcp: tuple[McpGrant, ...] = ()  # the MCP servers Bench signed in to for this run
+    mcp_config: Path | None = None  # Claude Code: the per-run --mcp-config file
 
     @property
     def model(self) -> str:
@@ -116,6 +119,10 @@ def claude_command(req: RunRequest) -> list[str]:
         spec = f"{_claude_path(path)}/**" if folder else _claude_path(path)
         deny += [f"{t}({spec})" for t in ("Read", "Edit", "Write")]
     cmd += ["--disallowedTools", ",".join(deny)]
+    if req.mcp_config is not None:
+        # Bench signs in to some of the agent's servers: the run gets exactly the servers in
+        # this file (Bench's, and the agent's others copied from Claude Code's config).
+        cmd += ["--mcp-config", str(req.mcp_config), "--strict-mcp-config"]
     if req.session_id:
         cmd += ["--resume", req.session_id]
     if req.model:
@@ -248,6 +255,11 @@ OWNER_COMMANDS = (
     "rollback",
     "answer",
     "token",
+    "account",
+    "mcp",
+    # Claude Code's headersHelper runs `bench mcp-token` outside the agent's tools; an agent
+    # never runs it itself (it would print a token into the conversation).
+    "mcp-token",
 )
 # git options that set config or the programs git runs: `-c core.pager=...` runs a program.
 GIT_DENIED_OPTIONS = ("-c", "--config-env", "--exec-path")

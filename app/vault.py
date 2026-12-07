@@ -5,6 +5,10 @@ They live in the private store (`app/keys.py`): the OS keychain, or a 0600 file 
 workspace. Never in the workspace, never in git, never in a prompt.
 Each run gets the secrets meant for its agent as environment variables. You set them in
 Settings → Secrets or with `bench secret set NAME`; nothing shows a value again.
+
+A secret with an agent list goes to those agents only. A GitHub token (GH_TOKEN, GITHUB_TOKEN,
+GH_ENTERPRISE_TOKEN) without a list goes only to agents that work on GitHub (`gh` on the shell
+list, or a GitHub MCP server); any other secret without a list goes to every agent.
 """
 
 import re
@@ -14,9 +18,11 @@ from typing import Any, cast
 
 from stario.json import dumps, loads
 
-from app.workspace import Workspace, WorkspaceError
+from app.accounts import github_agent
+from app.workspace import Agent, Settings, Workspace, WorkspaceError
 
 NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+GITHUB_NAMES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,8 +32,13 @@ class Secret:
     agents: tuple[str, ...] = ()  # the agents that get it; empty: every agent
     updated: str = ""
 
-    def for_agent(self, agent: str) -> bool:
-        return not self.agents or agent in self.agents
+    def for_agent(self, agent: Agent) -> bool:
+        if self.agents:
+            return agent.name in self.agents
+        return github_agent(agent) if self.name in GITHUB_NAMES else True
+
+    def users(self, settings: Settings) -> tuple[str, ...]:
+        return tuple(a.name for a in settings.agents.values() if self.for_agent(a))
 
 
 def load(ws: Workspace) -> list[Secret]:
@@ -74,7 +85,7 @@ def remove(ws: Workspace, name: str) -> bool:
     return True
 
 
-def env_for(ws: Workspace, agent: str) -> dict[str, str]:
+def env_for(ws: Workspace, agent: Agent) -> dict[str, str]:
     """The secrets one agent's run gets. A broken file gives none, and the run goes on."""
     try:
         return {s.name: s.value for s in load(ws) if s.for_agent(agent)}
