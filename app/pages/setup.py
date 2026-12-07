@@ -11,7 +11,7 @@ from stario.datastar import SSE, at, data, literal, read_signals
 from stario.json import dumps
 from stario.markup import HtmlElement
 
-from app import configure, vault
+from app import audit, configure, vault
 from app import data as db_
 from app.accounts import Accounts
 from app.avatars import EYES, HATS, PALETTE, STATES, Avatars, draw
@@ -30,6 +30,7 @@ from app.pages.accounts import (
     render_add_mcp,
     slug,
 )
+from app.pages.activity import Filter, render_activity
 from app.pages.start import Step, render_start, start_steps
 from app.urls import (
     ACCOUNT_AGENTS,
@@ -52,7 +53,6 @@ from app.urls import (
     NOTIFY_TEST,
     PROVIDER_PATH,
     ROLLBACK,
-    RUNS,
     SAY_HELLO,
     SECRET_DELETE,
     SECRET_PUT,
@@ -70,6 +70,7 @@ TABS = (
     ("agents", "Agents"),
     ("bench", "Bench"),
     ("cli", "CLI"),
+    ("activity", "Activity"),
 )
 REPO_MODE = {"worktree": "own branch", "lock": "one at a time", "shared": "shared"}
 
@@ -240,12 +241,19 @@ class SetupPage:
 
     # Forms ---------------------------------------------------------------------------
 
-    async def _change(self, w: Writer, fn, *args, ok: str, back: str) -> None:
+    async def _change(
+        self, w: Writer, fn, *args, ok: str, back: str, kind: str = "settings"
+    ) -> None:
         try:
             await asyncio.to_thread(fn, self.ws, *args)
         except WorkspaceError as e:
             SSE(w).patch_signals({"_toast": str(e)})
             return
+        # The audit keeps what changed, never a secret's value.
+        shown = [str(a) for a in args if not (kind == "secret" and a is args[1])]
+        await self.db.write(
+            audit.record, kind, fn.__name__.replace("_", " "), " ".join(shown)[:300]
+        )
         c_ = self.connections
         asyncio.get_running_loop().create_task(c_.refresh())
         SSE(w).patch_signals({"_toast": ok})
@@ -314,11 +322,14 @@ class SetupPage:
             agents,
             ok=f"{name} saved. The next runs get it.",
             back="secrets",
+            kind="secret",
         )
 
     async def secret_delete(self, c: Context, w: Writer) -> None:
         name = c.match.params["name"]
-        await self._change(w, vault.remove, name, ok=f"{name} removed.", back="secrets")
+        await self._change(
+            w, vault.remove, name, ok=f"{name} removed.", back="secrets", kind="secret"
+        )
 
     async def notify_test(self, c: Context, w: Writer) -> None:
         if self.engine.notifier is None:
@@ -405,6 +416,10 @@ class SetupPage:
             body = self.releases()
         elif tab == "cli":
             body = render_cli(str(self.ws.toml))
+        elif tab == "activity":
+            f = Filter.of(c)
+            names = sorted(settings.agents) if settings else []
+            body = render_activity(f.rows(self.db), f, names, self.chrome)
         elif settings is None:
             body = h.P({"class": "callout bad"}, icon("alert"), error)
         elif tab == "agents":
@@ -423,7 +438,11 @@ class SetupPage:
                 head(
                     "Settings",
                     "",
-                    h.A({"class": "btn ghost", "href": RUNS.href()}, icon("activity"), "Activity"),
+                    h.A(
+                        {"class": "btn ghost", "href": SETUP.href(query={"tab": "activity"})},
+                        icon("activity"),
+                        "Activity",
+                    ),
                 ),
                 h.Div({"class": "callout bad"}, icon("alert"), error)
                 if error and tab != "agents"
@@ -481,7 +500,7 @@ class SetupPage:
 GROUP_NOTES = {
     "Providers": "Agent apps that do the work",
     "MCP servers": "Extra tools for agents",
-    "Tools": "Command-line tools with a sign-in",
+    "Tools": "Programs the agents run, dictation, notifications",
     "Sources": "Where work comes from",
 }
 
@@ -527,15 +546,39 @@ def render_connections(
                 "Check now",
             ),
         ),
-        *[
-            h.Div(
-                {"class": "conn-group"},
-                h.H2(group, h.Span({"class": "muted small"}, GROUP_NOTES.get(group, ""))),
-                h.Ul({"class": "rows"}, *[render_conn(c, jobs or {}) for c in rows]),
-            )
-            for group, rows in groups.items()
-        ],
+        *[render_group(g, groups.get(g, []), jobs or {}) for g in GROUP_ORDER if items],
         None if items else h.P({"class": "empty"}, "The first check runs at start."),
+    )
+
+
+# Providers and MCP servers first; the plain tools (make, npm, python3…) fold away.
+GROUP_ORDER = ("Providers", "MCP servers", "Sources", "Tools")
+
+
+def render_group(group: str, rows: list[Connection], jobs: dict[str, Job]) -> HtmlElement | None:
+    if not rows and group != "MCP servers":
+        return None
+    title = h.H2(group, h.Span({"class": "muted small"}, GROUP_NOTES.get(group, "")))
+    listing = (
+        h.Ul({"class": "rows"}, *[render_conn(c, jobs) for c in rows])
+        if rows
+        else h.P({"class": "empty"}, "No MCP servers yet. Add one below, or in a CLI's own config.")
+    )
+    if group != "Tools":
+        return h.Div({"class": "conn-group"}, title, listing)
+    bad = sum(1 for c in rows if c.status in ("error", "warn") and c.used_by)
+    return h.Details(
+        {"class": "conn-group tools-group", "id": "tools-group"},
+        data.preserve_attr("open"),
+        {"open": True} if bad else {},
+        h.Summary(
+            h.Span({"class": "h2"}, group),
+            h.Span({"class": "muted small"}, f"{len(rows)} · {GROUP_NOTES['Tools']}"),
+            h.Span({"class": "badge s-warn"}, h.Span({"aria-hidden": "true"}, "!"), str(bad))
+            if bad
+            else None,
+        ),
+        listing,
     )
 
 

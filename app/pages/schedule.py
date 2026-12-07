@@ -14,7 +14,14 @@ from app.engine import Engine
 from app.layout import Chrome, busy, head, icon, project_chip, when
 from app.pages.chat import agent_options
 from app.schedule import PRESETS, ScheduleError, describe, iso, next_time, parse_when
-from app.urls import ADD_TIMER, DELETE_TIMER, SCHEDULE, SCHEDULE_LIVE, TOGGLE_TIMER
+from app.urls import (
+    ADD_TIMER,
+    DELETE_TIMER,
+    RESTORE_TIMER,
+    SCHEDULE,
+    SCHEDULE_LIVE,
+    TOGGLE_TIMER,
+)
 from app.workspace import Settings, Workspace, WorkspaceError
 
 
@@ -41,6 +48,7 @@ class SchedulePage:
         app.add(ADD_TIMER, self.add)
         app.add(TOGGLE_TIMER, self.toggle)
         app.add(DELETE_TIMER, self.delete)
+        app.add(RESTORE_TIMER, self.restore)
 
     def settings(self) -> Settings | None:
         try:
@@ -51,13 +59,16 @@ class SchedulePage:
     def timers(self) -> list[Timer]:
         return db_.list_timers(self.db)
 
+    def listing(self) -> HtmlElement:
+        return render_list(self.timers(), db_.deleted_timers(self.db))
+
     async def show(self, c: Context, w: Writer) -> None:
         w.html(
             self.chrome.shell(
                 "schedule",
                 "Schedule",
                 head("Schedule", "", render_add(self.settings())),
-                render_list(self.timers()),
+                self.listing(),
             )
         )
 
@@ -65,7 +76,7 @@ class SchedulePage:
         sse = SSE(w)
         async with self.db.watch(TIMER_CHANGES) as changes:
             async for _ in c.alive(changes):
-                sse.patch_elements(render_list(self.timers()))
+                sse.patch_elements(self.listing())
 
     async def add(self, c: Context, w: Writer) -> None:
         s = await read_signals(c.req)
@@ -106,7 +117,17 @@ class SchedulePage:
         if timer_id is None or not await self.db.write(db_.delete_timer, timer_id):
             SSE(w).patch_signals({"_toast": "Not found."})
             return
-        w.empty()
+        SSE(w).patch_signals(
+            {"_toast": f"Timer #{timer_id} deleted.", "_undo": RESTORE_TIMER.href(timer_id)}
+        )
+
+    async def restore(self, c: Context, w: Writer) -> None:
+        timer_id = self._id(c)
+        if timer_id is None or not await self.db.write(db_.restore_timer, timer_id):
+            SSE(w).patch_signals({"_toast": "Too late: it was deleted more than 7 days ago."})
+            return
+        self.engine.wake()
+        SSE(w).patch_signals({"_toast": f"Timer #{timer_id} is back."})
 
 
 def render_row(t: Timer) -> HtmlElement:
@@ -150,7 +171,35 @@ def render_row(t: Timer) -> HtmlElement:
     )
 
 
-def render_list(timers: list[Timer]) -> HtmlElement:
+def render_deleted(gone: list[Timer]) -> HtmlElement | None:
+    """Deleted in the last 7 days: each can come back."""
+    if not gone:
+        return None
+    return h.Details(
+        {"class": "deleted-timers"},
+        data.preserve_attr("open"),
+        h.Summary({"class": "muted small"}, f"Deleted in the last 7 days ({len(gone)})"),
+        h.Ul(
+            {"class": "rows"},
+            *[
+                h.Li(
+                    {"id": f"tmd{t.id}", "class": "split-row"},
+                    h.Span({"class": "muted"}, t.prompt.splitlines()[0][:120] if t.prompt else ""),
+                    h.Button(
+                        {"type": "button", "class": "btn small ghost"},
+                        data.on("click", at.post(RESTORE_TIMER.href(t.id))),
+                        *busy(f"_brt{t.id}"),
+                        icon("back"),
+                        "Restore",
+                    ),
+                )
+                for t in gone
+            ],
+        ),
+    )
+
+
+def render_list(timers: list[Timer], gone: list[Timer] | None = None) -> HtmlElement:
     return h.Section(
         {"id": "timers"},
         data.init(at.get(SCHEDULE_LIVE.href())),
@@ -175,6 +224,7 @@ def render_list(timers: list[Timer]) -> HtmlElement:
                 ],
             ),
         ),
+        render_deleted(gone or []),
     )
 
 

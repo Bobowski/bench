@@ -33,8 +33,9 @@ from typing import Any
 
 from litewriter import LiteWriter, Tx
 from stario import App, Relay
+from stario.json import dumps
 
-from app import acp, connectors, data, procs, repos, runner, vault
+from app import acp, audit, connectors, data, procs, repos, runner, vault
 from app.accounts import Accounts, github_agent
 from app.config import agent_env
 from app.data import (
@@ -71,7 +72,8 @@ from app.workspace import Agent, Project, Provider, Settings, Workspace, Workspa
 
 TAIL = 400  # live log lines kept per running run
 ROLLBACK = "(rollback)"  # the ref of an upgrades row that stands for your rollback
-PERMIT_OPTIONS = ("Allow", "Allow for this task", "Deny")
+# The one set of labels for a permission card, in the UI, the CLI and the docs.
+PERMIT_OPTIONS = ("Allow once", "Allow for this task", "Deny")
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,6 +583,8 @@ class Engine:
         self.ws.runs_dir.mkdir(parents=True, exist_ok=True)
         base = self.ws.runs_dir / str(run_id)
         Path(f"{base}{suffix}.prompt.md").write_text(req.prompt)
+        # The rules in force for this run, as they were: the run page explains its choices.
+        Path(f"{base}.rules.json").write_text(dumps(rules_of(req)))
         tail = self.tails.setdefault(run_id, deque(maxlen=TAIL))
         stderr: deque[str] = deque(maxlen=40)
         token = secrets.token_urlsafe(32)
@@ -698,13 +702,31 @@ class Engine:
         remember = ask_key(tool)  # '' : "Allow for this task" counts for this call only
         key = (req.thread, remember)
         tail = self.tails.setdefault(run_id, deque(maxlen=TAIL))
+        what = describe(tool)
+        task_id = thread_task_id(req.thread)
+
+        async def keep(actor: str, ok: bool, detail: str = "") -> None:
+            await self.db.write(
+                audit.record,
+                "tool",
+                what,
+                detail,
+                actor=actor,
+                verdict="allow" if ok else "deny",
+                agent=req.agent.name,
+                run_id=run_id,
+                task_id=task_id,
+            )
+
         if verdict == "ask" and remember and key in self.allowed:
-            verdict = "allow"
+            await keep("you", True, f"allowed for this task: {remember}")
+            return True
         if verdict != "ask":
             if verdict == "deny":
-                self._show(run_id, tail, f"denied: {describe(tool)}")
+                self._show(run_id, tail, f"denied: {what}")
+            await keep("rules", verdict == "allow")
             return verdict == "allow"
-        question = f"{req.agent.name} wants to {describe(tool)}"
+        question = f"{req.agent.name} wants to {what}"
         approval_id = await self.db.write(
             data.add_approval,
             req.agent.name,
@@ -727,14 +749,14 @@ class Engine:
                 ok = approval.status == "answered" and (
                     answer.startswith("allow") or data.is_yes(answer)  # `bench answer 7 yes`
                 )
-                self._show(
-                    run_id, tail, f"{'allowed' if ok else 'denied'} by you: {describe(tool)}"
-                )
+                self._show(run_id, tail, f"{'allowed' if ok else 'denied'} by you: {what}")
+                await keep("you" if approval.by == "you" else "timeout", ok, approval.answer)
                 return ok
             await asyncio.wait({shutdown}, timeout=0.5)
             waited += 0.5
-        await self.db.write(data.expire_permissions, req.thread)
-        self._show(run_id, tail, f"no answer in time: {describe(tool)} not allowed")
+        await self.db.write(data.time_out, approval_id)
+        self._show(run_id, tail, f"no answer in time: {what} not allowed")
+        await keep("timeout", False, f"no answer in {int(settings.ask_timeout // 60)} min")
         return False
 
     async def _notify_task(self, task_id: int) -> None:
@@ -795,9 +817,17 @@ class Engine:
         procs.stop_soon(proc, self.grace)
         return True
 
-    async def cancel(self, task_id: int) -> list[int]:
+    async def cancel(self, task_id: int, by: str = "you") -> list[int]:
         """Cancel a task and its open subtasks: stop their runs, release their folders."""
-        ids = await self.db.write(data.cancel_tree, task_id)
+
+        def write(tx: Tx) -> list[int]:
+            ids = data.cancel_tree(tx, task_id)
+            if ids:
+                more = f"with subtasks {', '.join(f'#{i}' for i in ids[1:])}" if ids[1:] else ""
+                audit.record(tx, "cancel", f"task #{task_id}", more, actor=by, task_id=task_id)
+            return ids
+
+        ids = await self.db.write(write)
         for i in ids:
             self.stop_thread(task_thread(i))
         try:
@@ -1267,6 +1297,7 @@ class Engine:
         when a row in the database stands behind it."""
 
         def write(tx: Tx) -> int:
+            audit.record(tx, "rollback", "the previous release")
             return data.add_upgrade(tx, None, "you", ROLLBACK, "requested", None)
 
         upgrade_id = await self.db.write(write)
@@ -1324,6 +1355,24 @@ class Engine:
         data.add_event(
             tx, task.agent, task_thread(task.id), f"upgrade.{status}", text, source="supervisor"
         )
+
+
+def rules_of(req: RunRequest) -> dict[str, object]:
+    """What an agent was allowed in one run (the run page's "Why it did this")."""
+    a = req.agent
+    return {
+        "agent": a.name,
+        "provider": req.provider.name,
+        "shell": list(a.shell),
+        "write": a.write,
+        "push": a.push,
+        "mcp": list(a.mcp),
+        "fetch": list(a.fetch),
+        "quarantine": req.scope.quarantine,
+        "writable": [str(p) for p in req.scope.writable] if req.scope.quarantine else [],
+        "cwd": str(req.cwd),
+        "mcp_given": [g.name for g in req.mcp],
+    }
 
 
 def _batch_table(tasks: list[Task]) -> str:

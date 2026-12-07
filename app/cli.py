@@ -117,14 +117,56 @@ def cmd_secret(a: argparse.Namespace) -> None:
                 else getpass.getpass(f"{a.name}: ")
             )
             vault.put(ws, a.name, value, tuple(a.agent or ()))
+            _audit("secret", f"put {a.name}", " ".join(a.agent or ()))
             print(f"{a.name} saved.")
         elif a.secret_cmd == "rm":
-            print(f"{a.name} removed." if vault.remove(ws, a.name) else f"no secret {a.name}")
+            gone = vault.remove(ws, a.name)
+            if gone:
+                _audit("secret", f"remove {a.name}")
+            print(f"{a.name} removed." if gone else f"no secret {a.name}")
         else:
             for x in vault.load(ws):
                 print(f"{x.name}  {'for ' + ', '.join(x.agents) if x.agents else 'every agent'}")
     except WorkspaceError as e:
         raise CliError(str(e)) from e
+
+
+def _db_path() -> Path:
+    from app.config import Config
+
+    return Config(bench_home=home()).db_path
+
+
+def _audit(kind: str, target: str, detail: str = "") -> None:
+    """A row in the audit trail for what you did in the terminal (no server needed)."""
+    from app import audit
+
+    path = _db_path()
+    if path.parent.is_dir():
+        with contextlib.suppress(Exception):  # the audit never blocks your command
+            audit.append(str(path), kind, target, detail)
+
+
+def cmd_audit(a: argparse.Namespace) -> None:
+    """The audit trail: permission decisions and what you did, newest first."""
+    query = urllib.parse.urlencode(
+        {k: v for k, v in (("since", a.since), ("kind", a.kind), ("agent", a.agent)) if v}
+    )
+    rows = call("GET", f"/api/audit?{query}")["entries"]
+    if a.json:
+        return show(rows, True)
+    if a.csv:
+        from app import audit
+
+        entries = [audit.Entry(**r) for r in rows]
+        print(audit.to_csv(entries), end="")
+        return
+    from app import audit
+
+    for r in reversed(rows):
+        print(audit.line(audit.Entry(**r)))
+    if not rows:
+        print("nothing in this time")
 
 
 def cmd_token(a: argparse.Namespace) -> None:
@@ -380,6 +422,8 @@ def _print_messages(rows: list[dict[str, Any]]) -> int:
         if m["role"] in ("task", "item"):
             continue  # cards in the web page
         print(f"\n[{when(m['created'])}] {who}:\n{m['body']}")
+        if m.get("answer"):
+            print(f"  → {m['answer']}")
         last = int(m["id"])
     return last
 
@@ -588,6 +632,16 @@ def cmd_task_cancel(a: argparse.Namespace) -> None:
 def cmd_task_retry(a: argparse.Namespace) -> None:
     call("POST", f"/api/tasks/{a.id}/retry", {})
     print(f"task #{a.id} runs again")
+
+
+def cmd_task_restore(a: argparse.Namespace) -> None:
+    r = call("POST", f"/api/tasks/{a.id}/restore", {})
+    print("restored " + ", ".join(f"#{i}" for i in r["restored"]))
+
+
+def cmd_timer_restore(a: argparse.Namespace) -> None:
+    call("POST", f"/api/timers/{a.id}/restore", {})
+    print(f"timer #{a.id} is back")
 
 
 def cmd_task_say(a: argparse.Namespace) -> None:
@@ -1075,6 +1129,9 @@ def parser() -> argparse.ArgumentParser:
     s = task.add_parser("retry", help="run a failed, cancelled or stuck task again")
     s.add_argument("id", type=int)
     s.set_defaults(fn=cmd_task_retry)
+    s = task.add_parser("restore", help="bring a cancelled task back, with its thread")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_task_restore)
     s = task.add_parser("say", help="add a note to a task; it wakes its agent")
     s.add_argument("id", type=int)
     s.add_argument("text", nargs="+")
@@ -1097,6 +1154,13 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--use", action="store_true", help="make every agent use it")
     s.set_defaults(fn=cmd_connect)
 
+    s = sub.add_parser("audit", help="permission decisions and what you did (--json, --csv)")
+    s.add_argument("--since", default="7d", help="7d, 12h, or a date (default 7d; 'all')")
+    s.add_argument("--kind", default="", help="tool, answer, cancel, secret, settings, …")
+    s.add_argument("--agent", default="")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--csv", action="store_true", help="CSV, oldest first, with a header")
+    s.set_defaults(fn=cmd_audit)
     s = sub.add_parser("token", help="print your owner token (for your own scripts)")
     s.set_defaults(fn=cmd_token)
 
@@ -1124,9 +1188,12 @@ def parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_timer_add)
     s = timer.add_parser("ls", help="list timers")
     s.set_defaults(fn=cmd_timer_ls)
-    s = timer.add_parser("rm", help="delete a timer")
+    s = timer.add_parser("rm", help="delete a timer (`bench timer restore` within 7 days)")
     s.add_argument("id", type=int)
     s.set_defaults(fn=cmd_timer_rm)
+    s = timer.add_parser("restore", help="bring a deleted timer back (within 7 days)")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_timer_restore)
 
     s = sub.add_parser("event", help="add an event to an agent's inbox (scripts, Power Automate)")
     s.add_argument("body", nargs="+", help="'-' reads stdin")

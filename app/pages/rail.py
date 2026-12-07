@@ -47,8 +47,8 @@ from app.urls import (
     UNDO_ANSWER,
 )
 
-# What a reply chip says for an option the run gave (the answer sent stays the option).
-REPLY_WORDS = {"allow": "Yes, once", "allow for this task": "Yes, for this task", "deny": "No"}
+# A permission card from before the labels were one set ("Allow") says it the new way.
+REPLY_WORDS = {"allow": "Allow once"}
 NO_WORDS = {"deny", "no", "reject", "stop", "cancel"}
 ENTER_SENDS = (
     "if (evt.key === 'Enter' && !evt.shiftKey && !evt.isComposing) {"
@@ -64,8 +64,45 @@ def _asked(a: Approval) -> list[HtmlElement]:
     return [h.P(a.question)]
 
 
+def remind_ask_minutes(settings: object) -> int:
+    """`ask_timeout` in whole minutes, for "no answer in 15 min"."""
+    seconds = getattr(settings, "ask_timeout", 900.0)
+    return max(1, int(float(seconds) // 60))
+
+
+def outcome(a: Approval, ask_minutes: int = 15) -> tuple[str, str]:
+    return db_.ask_outcome(a, ask_minutes)
+
+
+def render_ask(
+    a: Approval,
+    ui: Chrome,
+    proof: Proof | None = None,
+    key: str = "",
+    ask_minutes: int = 15,
+) -> HtmlElement:
+    """A question in a conversation, in place: while it waits, the yellow card with its
+    replies; after, one paper bubble with the question and your answer under it."""
+    if a.status == "pending":
+        return render_approval(a, ui, proof, key=key)
+    tone, said = outcome(a, ask_minutes)
+    return speech(
+        ui.av(a.agent, "idle", AV.lg),
+        meta(
+            h.Strong(a.agent),
+            h.A({"href": TASK.href(a.task_id)}, f"task #{a.task_id}") if a.task_id else None,
+            h.Span({"class": "when"}, when(a.created)),
+        ),
+        *_asked(a),
+        h.P(classes("answered", f"t-{tone}"), icon("check" if tone == "ok" else "x"), said)
+        if said
+        else None,
+        key=key or f"q{a.id}",
+    )
+
+
 def render_approval(
-    a: Approval, ui: Chrome, proof: Proof | None = None, size: int = AV.lg
+    a: Approval, ui: Chrome, proof: Proof | None = None, size: int = AV.lg, key: str = ""
 ) -> HtmlElement:
     """A question as a yellow bubble from the agent, with reply chips on your side. A chip
     answers at once; typed text needs a second press, so a stray paste or Enter never answers
@@ -73,6 +110,7 @@ def render_approval(
     shows what would go out. A permission comes from a run that waits for it: only its chips
     answer, with no undo."""
     options = [str(o) for o in cast(list[object], loads(a.options or "[]"))]
+    dom = key or f"q{a.id}"
     key, sure, write = f"reply{a.id}", f"_sure{a.id}", f"_write{a.id}"
     send = at.post(ANSWER.href(a.id), payload=f"{{answer: ${key}}}")
     live = a.kind == "permission"
@@ -140,7 +178,7 @@ def render_approval(
             ),
         ],
         kind="ask",
-        key=f"q{a.id}",
+        key=dom,
         signals={key: "", sure: False, write: False},
     )
 

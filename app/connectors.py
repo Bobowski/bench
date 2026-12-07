@@ -31,13 +31,15 @@ from typing import Any, cast
 from stario import App, Relay
 from stario.json import dumps, loads
 
+from app import system
 from app.accounts import Account, Accounts
 from app.catalog import CATALOG
 from app.connect import Job
 from app.connect import connect as connect_cli
+from app.notify import desktop_status
 from app.workspace import Settings, Workspace, WorkspaceError
 
-GROUPS = ("Providers", "MCP servers", "Tools", "Sources")
+GROUPS = ("Providers", "MCP servers", "Sources", "Tools")
 SIGN_IN_TOOLS = {
     "gh": (["gh", "auth", "status"], "Logged in"),
     "databricks": (["databricks", "auth", "profiles"], "YES"),
@@ -45,6 +47,8 @@ SIGN_IN_TOOLS = {
     "az": (["az", "account", "show", "-o", "none"], ""),
 }
 PLAIN_TOOLS = ("git", "uv", "just", "npm", "python3", "textutil", "make")
+# Tools that only macOS has: elsewhere they are "not on this system", not an error.
+MAC_ONLY = {"textutil": "the scribe reads .docx with python3 or pandoc instead"}
 # On a Mac, /usr/bin holds stubs for these that only offer to install the Xcode command line
 # tools: `which` finds them on every Mac, so a check must ask xcode-select instead.
 XCRUN_STUBS = ("git", "swiftc", "make", "python3", "clang", "xcrun")
@@ -838,6 +842,15 @@ class Connections:
                     wanted.setdefault(tool, []).append(a.name)
 
         async def one(tool: str, users: list[str]) -> Connection:
+            if tool in MAC_ONLY and not system.is_mac():
+                return Connection(
+                    f"tool:{tool}",
+                    "Tools",
+                    tool,
+                    "off",
+                    f"not on this system (macOS only); {MAC_ONLY[tool]}",
+                    tuple(users),
+                )
             if tool not in SIGN_IN_TOOLS:
                 path = real_tool(tool)
                 missing = (
@@ -875,6 +888,10 @@ class Connections:
         found.append(
             Connection("tool:dictation", "Tools", "Dictation", status, f"{detail} · {langs}")
         )
+        n_status, n_detail = desktop_status() if s.notify.desktop else ("off", "off in bench.toml")
+        if s.notify.ntfy:
+            n_detail += " · ntfy push to your phone"
+        found.append(Connection("tool:notify", "Tools", "Notifications", n_status, n_detail))
         return found
 
     async def _sources(self, s: Settings) -> list[Connection]:

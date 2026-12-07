@@ -1,11 +1,44 @@
-// static/js/notify.js: the count of what needs you, in the tab title and on the tab's icon,
-// so you see it from your editor. The top bar's live stream sets $_needs; Bench itself sends
-// the desktop notifications (app/notify.py). "/" jumps to search.
+// static/js/notify.js: the count of what needs you, in the tab title and on the tab's icon.
+// The top bar's live stream sets $_needs and $_bell (the newest notification); after you
+// press "Allow in this browser", this tab shows each new one with the Notification API.
+// Bench itself sends the desktop and phone notifications (app/notify.py). "/" jumps to search.
 window.app ??= {};
 
 app.notify = {
   base: null,
   icon: null,
+  KEY: "bench-bell",
+
+  // Opt in: ask the browser once. The last notification shown is kept per browser, so two
+  // open tabs do not show the same one twice.
+  async allow(button) {
+    if (!("Notification" in window)) {
+      window.dispatchEvent(new CustomEvent("bench-toast", { detail: "This browser has no notifications." }));
+      return;
+    }
+    const answer = await Notification.requestPermission();
+    const words = { granted: "Notifications on in this browser.", denied: "The browser blocks notifications for Bench." };
+    window.dispatchEvent(new CustomEvent("bench-toast", { detail: words[answer] || "No answer." }));
+    if (answer === "granted" && button) button.textContent = "On in this browser";
+  },
+
+  // A new notification from Bench: show it once, only when allowed.
+  bell(note) {
+    if (!note || !note.id || !("Notification" in window)) return;
+    if (Notification.permission !== "granted") return;
+    const last = Number(localStorage.getItem(this.KEY) || 0);
+    if (!last) {
+      localStorage.setItem(this.KEY, String(note.id)); // the first look: nothing old pops up
+      return;
+    }
+    if (note.id <= last) return;
+    localStorage.setItem(this.KEY, String(note.id));
+    const n = new Notification(`Bench: ${note.title}`, { body: note.text, tag: `bench-${note.id}` });
+    n.onclick = () => {
+      window.focus();
+      n.close();
+    };
+  },
 
   title(n) {
     this.base ??= document.title.replace(/^\(\d+\) /, "");

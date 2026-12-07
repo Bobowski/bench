@@ -116,10 +116,12 @@ class DictationSettings:
 
 @dataclass(frozen=True, slots=True)
 class NotifySettings:
-    """Desktop notifications (a Mac's Notification Center)."""
+    """Notifications (app/notify.py): the desktop (macOS, Linux notify-send), the open browser
+    tab, and an optional ntfy URL for your phone (no default: you pick the topic)."""
 
     desktop: bool = True
     on: tuple[str, ...] = ("question", "failed", "done")
+    ntfy: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,12 +332,7 @@ def _parse_settings(raw: dict[str, Any]) -> Settings:
         github=github,
         dictation=dictation,
         pass_env=_strs(base["pass_env"], "bench.pass_env") if "pass_env" in base else PASS_ENV,
-        notify=NotifySettings(
-            desktop=bool(_table(raw, "notify").get("desktop", True)),
-            on=_strs(_table(raw, "notify")["on"], "notify.on")
-            if "on" in _table(raw, "notify")
-            else NotifySettings().on,
-        ),
+        notify=_notify_settings(_table(raw, "notify")),
     )
 
 
@@ -408,6 +405,18 @@ def _repo_mode(value: object, name: str) -> str:
     if mode not in ("worktree", "lock", "shared"):
         raise WorkspaceError(f"agents.{name}.repo must be worktree, lock or shared")
     return mode
+
+
+def _notify_settings(raw: dict[str, Any]) -> NotifySettings:
+    ntfy = str(raw.get("ntfy", "")).strip()
+    local = ntfy.startswith(("http://127.0.0.1", "http://localhost"))
+    if ntfy and not (ntfy.startswith("https://") or local):
+        raise WorkspaceError('notify.ntfy must be an https:// URL, like "https://ntfy.sh/<topic>"')
+    return NotifySettings(
+        desktop=bool(raw.get("desktop", True)),
+        on=_strs(raw["on"], "notify.on") if "on" in raw else NotifySettings().on,
+        ntfy=ntfy,
+    )
 
 
 def _account_settings(raw: dict[str, Any]) -> AccountSettings:

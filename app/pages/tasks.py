@@ -40,7 +40,7 @@ from app.layout import (
 from app.pages.chat import agent_options, attach_button, composer_buttons, render_message
 from app.pages.output import attached_note
 from app.pages.proofview import money, render_diff, render_proof
-from app.pages.rail import render_approval, render_person
+from app.pages.rail import remind_ask_minutes, render_approval, render_ask, render_person
 from app.proof import Proof, claims
 from app.text import fence_pastes
 from app.urls import (
@@ -54,6 +54,7 @@ from app.urls import (
     TASK_DONE,
     TASK_HAND,
     TASK_LIVE,
+    TASK_RESTORE,
     TASK_RETRY,
     TASK_SAY,
     TASKS,
@@ -90,6 +91,7 @@ class TasksPage:
         app.add(TASK_DISMISS, self.dismiss)
         app.add(TASK_HAND, self.hand)
         app.add(TASK_DONE, self.done)
+        app.add(TASK_RESTORE, self.restore)
 
     def settings(self) -> Settings | None:
         try:
@@ -174,10 +176,13 @@ class TasksPage:
     async def view(self, task: Task) -> HtmlElement:
         thread = task_thread(task.id)
         proof = await self.engine.proof(task)
-        approvals = db_.list_approvals(self.db, "pending", thread)
+        messages = db_.list_messages(self.db, thread)
+        asks = db_.approvals_by_id(self.db, [m.ref for m in messages if m.ref])
+        # A question with no bubble in the thread (from before bubbles had one) shows at the end.
+        approvals = [a for a in db_.list_approvals(self.db, "pending", thread) if a.id not in asks]
         return render_task(
             task,
-            db_.list_messages(self.db, thread),
+            messages,
             approvals,
             db_.list_runs(self.db, thread, limit=20),
             self.ws.read(f"tasks/{task.id}.md"),
@@ -188,6 +193,8 @@ class TasksPage:
             proof,
             claims(task.result, proof) if task.status == "done" else [],
             db_.task_cost(self.db, task.id),
+            asks,
+            remind_ask_minutes(self.settings()),
         )
 
     async def detail(self, c: Context, w: Writer) -> None:
@@ -281,7 +288,7 @@ class TasksPage:
     async def retry(self, c: Context, w: Writer) -> None:
         task = self._task(c)
         if task is None or not await self.db.write(db_.retry_task, task.id):
-            SSE(w).patch_signals({"_toast": "It is running or waiting: nothing to retry."})
+            SSE(w).patch_signals({"_toast": "It runs again by itself, or it is still running."})
             return
         self.engine.wake()
         SSE(w).patch_signals({"_toast": f"#{task.id} runs again."})
@@ -293,7 +300,19 @@ class TasksPage:
             SSE(w).patch_signals({"_toast": "The task is not open."})
             return
         more = f" and {len(ids) - 1} subtask(s)" if len(ids) > 1 else ""
-        SSE(w).patch_signals({"_toast": f"#{ids[0]}{more} cancelled."})
+        SSE(w).patch_signals(
+            {"_toast": f"#{ids[0]}{more} cancelled.", "_undo": TASK_RESTORE.href(ids[0])}
+        )
+
+    async def restore(self, c: Context, w: Writer) -> None:
+        """Undo a cancel: the task goes back to queued with its thread and session."""
+        task = self._task(c)
+        ids = await self.db.write(db_.restore_task, task.id) if task is not None else []
+        if not ids:
+            SSE(w).patch_signals({"_toast": "Only a cancelled task can come back."})
+            return
+        self.engine.wake()
+        SSE(w).patch_signals({"_toast": f"#{ids[0]} is back in the queue."})
 
 
 def retry_button(t: Task, small: bool = False) -> HtmlElement:
@@ -557,6 +576,8 @@ def render_task(
     proof: Proof | None = None,
     gaps: list[str] | None = None,
     cost: float | None = None,
+    asks: dict[int, Approval] | None = None,
+    ask_minutes: int = 15,
 ) -> HtmlElement:
     """A task is a conversation about one piece of work: a head that starts it (who, what,
     how it goes), the thread (the brief, the agent's updates, subtask results, questions),
@@ -571,7 +592,7 @@ def render_task(
     person = is_person(t.agent)
     # The result is often the agent's last message already: say it once.
     said = any(m.role == "agent" and m.body.strip() == t.result.strip() for m in messages)
-    open_asks = {f"Asks: {a.question}" for a in approvals if a.kind == "question"}
+    asks = asks or {}
     return h.Div(
         {"id": "task"},
         data.init(at.get(TASK_LIVE.href(t.id))),
@@ -619,6 +640,15 @@ def render_task(
                 )
                 if is_open
                 else None,
+                h.Button(
+                    {"type": "button", "class": "btn"},
+                    data.on("click", at.post(TASK_RESTORE.href(t.id))),
+                    *busy(f"_brestore{t.id}"),
+                    icon("back"),
+                    "Restore",
+                )
+                if t.status == "cancelled"
+                else None,
                 retry_button(t) if t.status in ("failed", "cancelled") or stuck else None,
             ),
         ),
@@ -638,9 +668,13 @@ def render_task(
                     key="brief",
                 ),
                 *[
-                    render_message(m, ui, key=f"m{m.id}")
+                    (
+                        render_ask(asks[m.ref], ui, proof, f"m{m.id}", ask_minutes)
+                        if m.role == "ask" and m.ref in asks
+                        else render_message(m, ui, key=f"m{m.id}")
+                    )
                     for m in messages
-                    if m.body not in open_asks  # an open question shows once: as its card
+                    if m.role != "ask" or m.ref in asks
                 ],
                 *[render_sub(k, ui) for k in kids],
                 speech(

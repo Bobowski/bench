@@ -130,16 +130,26 @@ def start_steps(
         ),
         Step(
             "notify",
-            "Notifications on your desktop",
-            s.notify.desktop,
-            "Questions, failures and finished work reach you in your editor. "
-            "The first one may ask for permission (System Settings → Notifications → Script Editor).",
+            "Notifications",
+            s.notify.desktop or bool(s.notify.ntfy),
+            "Bench tells you when a question waits, a task fails, or your work is done. "
+            "1. Press Send a test. 2. If nothing shows, allow notifications for Bench in your "
+            "system settings. 3. Press Allow in this browser to get them from this tab too. "
+            'For your phone, set ntfy = "https://ntfy.sh/<your topic>" under [notify].',
             needed=False,
-            action=h.Button(
-                {"type": "button", "class": "btn small"},
-                data.on("click", at.post(NOTIFY_TEST.href())),
-                icon("bell"),
-                "Send a test",
+            action=h.Div(
+                {"class": "row-actions"},
+                h.Button(
+                    {"type": "button", "class": "btn small"},
+                    data.on("click", at.post(NOTIFY_TEST.href())),
+                    icon("bell"),
+                    "Send a test",
+                ),
+                h.Button(
+                    {"type": "button", "class": "btn small ghost"},
+                    data.on("click", "app.notify.allow(evt.currentTarget)"),
+                    "Allow in this browser",
+                ),
             ),
         ),
     ]

@@ -102,7 +102,7 @@ class Dictation:
         if engine == "browser":
             return "warn", "the browser's speech service: audio goes to Google or Apple"
         if platform.system() != "Darwin":
-            return "error", "needs macOS"
+            return "off", 'not on this system (macOS only): set engine = "browser" or "off"'
         if not self._stale():
             return "ok", "the Mac's on-device speech engine; audio stays on this Mac"
         if connectors.real_tool("swiftc") is None:

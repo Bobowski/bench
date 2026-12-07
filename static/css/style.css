@@ -581,6 +581,12 @@ main.wide { max-width: none; padding: 0; flex: 1; min-height: 0; display: flex; 
 .reply-form { display: flex; gap: var(--s2); align-items: flex-end; justify-content: flex-end; }
 .reply-form textarea, .reply-form input { flex: 1; min-width: 0; max-width: 420px; min-height: 36px; max-height: 160px; resize: none; field-sizing: content; border-radius: var(--r3); }
 .msg .sure { margin: 0; justify-self: end; }
+/* Under a question that ended: your answer, or why it ended. Colour on the symbol only. */
+.answered { display: flex; align-items: center; gap: var(--s1); margin: var(--s2) 0 0; padding-top: var(--s2); border-top: var(--hair) solid var(--line); font-size: var(--t-sm); font-weight: var(--w-medium); color: var(--ink); }
+.answered .icon { width: 14px; height: 14px; flex: none; }
+.answered.t-ok .icon { color: var(--ok); }
+.answered.t-bad .icon { color: var(--bad); }
+.answered.t-muted { color: var(--muted); font-weight: var(--w-regular); }
 /* A line from Bench or an agent about the work: small, between the bubbles */
 .msg-line { display: flex; align-items: center; gap: var(--s2); margin: var(--s1) 0; padding-left: calc(var(--av-lg) + var(--s3)); font-size: var(--t-sm); color: var(--muted); }
 .msg-line strong { color: var(--ink); font-weight: var(--w-bold); }
@@ -729,6 +735,14 @@ pre.viewer { white-space: pre-wrap; }
 .fact dt { font-size: var(--t-xs); color: var(--muted); }
 .fact dd { margin: 0; font-weight: var(--w-bold); }
 .fact.bad dd { color: var(--bad); }
+/* A run's rules in force: name, value (the run page's "Why it did this") */
+.why { max-width: var(--col); }
+.rules-list { display: grid; grid-template-columns: max-content 1fr; gap: var(--s1) var(--s4); margin: 0 0 var(--s3); font-size: var(--t-md); }
+.rules-list dt { color: var(--muted); }
+.rules-list dd { margin: 0; overflow-wrap: anywhere; }
+.audit-filters { margin: var(--s3) 0; }
+.audit-what { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.deleted-timers { margin-top: var(--s5); }
 .rows.dense { margin: 0 0 var(--s3); font-size: var(--t-sm); }
 .rows.dense li { padding: var(--s1) 0; border-bottom: var(--hair) solid var(--line); display: flex; gap: var(--s2); align-items: baseline; overflow: hidden; }
 .rows.dense code { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -774,6 +788,12 @@ pre.viewer { white-space: pre-wrap; }
 .section-head .chips { margin: 0; }
 .conn-group { max-width: 960px; }
 .conn-group h2 { margin-top: var(--s5); }
+/* Tools fold away: the summary reads like a section head */
+.tools-group > summary { display: flex; align-items: baseline; gap: var(--s2); margin-top: var(--s5); padding: var(--s2) 0; cursor: pointer; list-style: none; border-bottom: var(--hair) solid var(--line); }
+.tools-group > summary::-webkit-details-marker { display: none; }
+.tools-group > summary::before { content: "▸"; color: var(--muted); transition: transform var(--dur-2) var(--ease); }
+.tools-group[open] > summary::before { transform: rotate(90deg); }
+.tools-group > summary .h2 { font: var(--w-bold) var(--t-base)/1.3 var(--sans); }
 .used { font-size: var(--t-sm); color: var(--muted); display: flex; gap: var(--s1); align-items: center; }
 .used .icon { width: 14px; height: 14px; }
 .connect-job { margin-top: var(--s2); padding: var(--s3); }
@@ -860,6 +880,7 @@ mark { background: var(--warn-soft); color: var(--ink); border-radius: 3px; padd
 /* ---- Toast: top right, never over the message box ---------------------------------- */
 
 #toast { position: fixed; top: calc(var(--bar) + var(--s3)); right: var(--s5); z-index: var(--z-toast); max-width: min(420px, calc(100vw - 2 * var(--s4))); background: var(--surface); color: var(--ink); padding: var(--s2) var(--s4); border: var(--bw) solid var(--edge); border-radius: var(--r2); font: var(--w-bold) var(--t-md)/1.45 var(--sans); box-shadow: var(--pop-lg); animation: toast-in var(--dur-3) var(--ease-pop); }
+#toast .toast-undo { margin-left: var(--s3); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(-8px) scale(0.96); } }
 
 /* ---- States: busy, new ------------------------------------------------------------- */

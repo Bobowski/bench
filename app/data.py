@@ -22,6 +22,8 @@ from typing import cast
 from litewriter import LiteWriter, Tx
 from stario.json import dumps
 
+from app import audit
+
 CHAT = "chat"  # your chat with the lead
 ME = "me"  # your log
 
@@ -172,6 +174,27 @@ def schema(tx: Tx) -> None:
         "CREATE TABLE IF NOT EXISTS secret_uses (name TEXT PRIMARY KEY, agent TEXT NOT NULL,"
         " used TEXT NOT NULL DEFAULT (datetime('now')))"
     )
+    # Pass 3 (2026-12-07): the audit trail, a question that resolves in place, budgets,
+    # soft-deleted timers.
+    audit.schema(tx)
+    # A message about an approval (role 'ask') points at it: the bubble shows its answer.
+    _add_column(tx, "messages", "ref", "INTEGER")
+    # When and how a question ended: 'you', 'timeout' (no answer in ask_timeout), 'ended'.
+    _add_column(tx, "approvals", "answered", "TEXT NOT NULL DEFAULT ''")
+    _add_column(tx, "approvals", "by", "TEXT NOT NULL DEFAULT ''")
+    # A deleted timer stays 7 days, so Undo can bring it back.
+    _add_column(tx, "timers", "deleted", "TEXT")
+    # The newest notifications, for the open browser tab (app/notify.py).
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS notices (id INTEGER PRIMARY KEY, kind TEXT NOT NULL,"
+        " title TEXT NOT NULL, text TEXT NOT NULL, created TEXT NOT NULL DEFAULT (datetime('now')))"
+    )
+    # "Raise for today" on a budget: the extra runs and cost you allowed for one day.
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS budget_days (day TEXT NOT NULL, agent TEXT NOT NULL,"
+        " runs INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0,"
+        " tokens INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, agent))"
+    )
 
 
 _PROJECT_OF_THREAD = (
@@ -217,7 +240,7 @@ def _search_schema(tx: Tx) -> None:
     tx.execute("DROP TRIGGER IF EXISTS search_msg")
     tx.execute(
         "CREATE TRIGGER search_msg AFTER INSERT ON messages"
-        " WHEN new.role IN ('you', 'agent') BEGIN"
+        " WHEN new.role IN ('you', 'agent', 'ask') BEGIN"
         " INSERT INTO search (kind, ref, project, title, body) VALUES"
         f" ('message', new.id, {_PROJECT_OF_THREAD}, new.thread, new.body); END"
     )
@@ -318,10 +341,11 @@ class Timer:
 class Message:
     id: int
     thread: str
-    role: str
+    role: str  # you | agent | system | task | item | ask (a question; ref = the approval)
     agent: str
     body: str
     created: str
+    ref: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,6 +360,8 @@ class Approval:
     status: str
     created: str
     kind: str = "question"  # question (the run ended; the answer wakes it) | permission (live)
+    answered: str = ""  # when it ended
+    by: str = ""  # who ended it: you | timeout | ended (the run ended first)
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,7 +424,8 @@ def thread_changes(thread: str) -> tuple[str, dict[str, str]]:
         "SELECT (SELECT max(id) FROM messages WHERE thread = :t),"
         " (SELECT count(*) || max(id) FROM runs WHERE thread = :t AND status = 'running'),"
         " (SELECT max(updated) || count(*) FROM tasks WHERE origin = :t),"
-        " (SELECT max(updated) || count(*) FROM items)",
+        " (SELECT max(updated) || count(*) FROM items),"
+        " (SELECT max(answered) || sum(status = 'pending') FROM approvals)",
         {"t": thread},
     )
 
@@ -417,16 +444,20 @@ BOARD_CHANGES = (
     " (SELECT count(*) || max(id) FROM runs WHERE status = 'running'),"
     " (SELECT count(*) FROM events WHERE status = 'pending'),"
     " (SELECT max(updated) || count(*) FROM upgrades),"
-    " (SELECT count(*) || max(id) || sum(status = 'done') FROM actions)"
+    " (SELECT count(*) || max(id) || sum(status = 'done') FROM actions),"
+    " (SELECT max(id) FROM notices)"
 )
 TASK_CHANGES = (
     "SELECT (SELECT updated || status FROM tasks WHERE id = :id),"
     " (SELECT max(id) FROM messages WHERE thread = :thread),"
-    " (SELECT max(id) || count(*) FROM approvals WHERE thread = :thread AND status = 'pending'),"
+    " (SELECT max(id) || count(*) || max(answered) FROM approvals WHERE thread = :thread),"
     " (SELECT max(id) || max(status) FROM runs WHERE thread = :thread),"
     " (SELECT max(updated) || count(*) FROM tasks WHERE parent_id = :id)"
 )
-TIMER_CHANGES = "SELECT count(*), max(id), max(last_fired), sum(active) FROM timers"
+TIMER_CHANGES = (
+    "SELECT count(*), max(id), max(last_fired), sum(active), count(deleted), max(deleted)"
+    " FROM timers"
+)
 
 
 # Events (the inbox) ---------------------------------------------------------
@@ -521,6 +552,14 @@ def recover(tx: Tx, max_attempts: int = 3) -> int:
         "UPDATE runs SET status = 'failed', ended = datetime('now'),"
         " summary = 'bench stopped during the run' WHERE status = 'running'"
     )
+    # A chat whose message failed too often says so, with Retry (render_message).
+    for agent, thread in tx.query(
+        "SELECT DISTINCT agent, thread FROM events WHERE status = 'running' AND attempts >= :m"
+        " AND (thread IN ('chat', 'me') OR thread LIKE 'dm:%')",
+        _AgentThread,
+        m=max_attempts,
+    ):
+        add_message(tx, thread, "system", "failed: Bench stopped during the run.", agent=agent)
     tx.execute(
         "UPDATE events SET status = 'failed' WHERE status = 'running' AND attempts >= :m",
         m=max_attempts,
@@ -541,6 +580,15 @@ def recover(tx: Tx, max_attempts: int = 3) -> int:
         " (SELECT id FROM tasks WHERE status IN ('queued', 'running', 'waiting'))"
     )
     return n
+
+
+@dataclass(frozen=True, slots=True)
+class _AgentThread:
+    agent: str
+    thread: str
+
+    def __iter__(self):
+        return iter((self.agent, self.thread))
 
 
 _NO_EVENTS = (
@@ -579,7 +627,7 @@ def stuck_tasks(db: LiteWriter, minutes: int = 10) -> list[int]:
     )
 
 
-def retry_task(tx: Tx, task_id: int) -> bool:
+def retry_task(tx: Tx, task_id: int, by: str = "you") -> bool:
     """Run a failed, cancelled or stuck task again: same brief, a fresh provider session."""
     task = get_task(tx, task_id)
     if task is None or task.status in ("running", "waiting"):
@@ -598,6 +646,7 @@ def retry_task(tx: Tx, task_id: int) -> bool:
         i=task_id,
     )
     drop_session(tx, task.agent, task_thread(task_id))
+    audit.record(tx, "retry", f"task #{task_id}", f"was {task.status}", actor=by, task_id=task_id)
     add_message(tx, task_thread(task_id), "you", "Retry.")
     add_event(tx, task.agent, task_thread(task_id), "retry", body, source="you")
     return True
@@ -882,6 +931,53 @@ def cancel_tree(tx: Tx, task_id: int) -> list[int]:
     return ids
 
 
+def restore_task(tx: Tx, task_id: int) -> list[int]:
+    """Undo a cancel: the task (and the subtasks cancelled with it) go back to queued, in the
+    same thread and provider session, and the agent goes on where it stopped."""
+    task = get_task(tx, task_id)
+    if task is None or task.status != "cancelled":
+        return []
+    ids = [task_id] + [
+        i
+        for i in tx.query(
+            "WITH RECURSIVE kids(id) AS (SELECT id FROM tasks WHERE parent_id = :p"
+            " UNION ALL SELECT t.id FROM tasks t JOIN kids k ON t.parent_id = k.id)"
+            " SELECT tasks.id FROM tasks JOIN kids ON kids.id = tasks.id"
+            " WHERE tasks.status = 'cancelled' AND tasks.updated >= :when",
+            int,
+            p=task_id,
+            when=task.updated,
+        )
+    ]
+    for i in ids:
+        t = get_task(tx, i)
+        if t is None:
+            continue
+        tx.execute(
+            "UPDATE tasks SET status = 'queued', result = '', updated = datetime('now')"
+            " WHERE id = :i",
+            i=i,
+        )
+        tx.execute(
+            "UPDATE events SET status = 'pending' WHERE thread = :t AND status = 'cancelled'",
+            t=task_thread(i),
+        )
+        if not is_person(t.agent):
+            add_event(
+                tx,
+                t.agent,
+                task_thread(i),
+                "restore",
+                "The user cancelled this task and has now restored it. Go on where you stopped.",
+                source="you",
+            )
+        else:
+            tx.execute("UPDATE tasks SET status = 'waiting' WHERE id = :i", i=i)
+    add_message(tx, task_thread(task_id), "you", "Restored.")
+    audit.record(tx, "undo", f"task #{task_id} restored", " ".join(f"#{i}" for i in ids[1:]))
+    return ids
+
+
 def cancel_task(tx: Tx, task_id: int) -> bool:
     task = get_task(tx, task_id)
     if task is None or task.status not in OPEN_TASK_STATES:
@@ -900,16 +996,20 @@ def cancel_task(tx: Tx, task_id: int) -> bool:
 
 # Messages (outbox + conversation) ----------------------------------------------
 
-_MSG_COLS = "id, thread, role, agent, body, created"
+_MSG_COLS = "id, thread, role, agent, body, created, ref"
 
 
-def add_message(tx: Tx, thread: str, role: str, body: str, agent: str = "") -> int:
+def add_message(
+    tx: Tx, thread: str, role: str, body: str, agent: str = "", ref: int | None = None
+) -> int:
     return tx.value(
-        "INSERT INTO messages (thread, role, agent, body) VALUES (:t, :r, :a, :b) RETURNING id",
+        "INSERT INTO messages (thread, role, agent, body, ref) VALUES (:t, :r, :a, :b, :f)"
+        " RETURNING id",
         t=thread,
         r=role,
         a=agent,
         b=body,
+        f=ref,
     )
 
 
@@ -1109,7 +1209,9 @@ def set_item_status(tx: Tx, item_id: int, status: str) -> bool:
 
 # Approvals ---------------------------------------------------------------------
 
-_APPROVAL_COLS = "id, task_id, agent, thread, question, options, answer, status, created, kind"
+_APPROVAL_COLS = (
+    "id, task_id, agent, thread, question, options, answer, status, created, kind, answered, by"
+)
 
 
 def add_approval(
@@ -1127,15 +1229,15 @@ def add_approval(
         o=dumps(options),
         k=kind,
     )
+    # One bubble per place: it shows the question, then your answer under it.
+    add_message(tx, thread, "ask", question, agent=agent, ref=approval_id)
     if kind == "permission":
-        add_message(tx, thread, "system", f"asks: {question}", agent=agent)
         return approval_id
     if task_id is not None:
         set_task_status(tx, task_id, "waiting")
-    add_message(tx, thread, "agent", f"Asks: {question}", agent=agent)
     if not is_talk(thread):
         task = get_task(tx, task_id) if task_id is not None else None
-        add_message(tx, task_home(task), "system", f"asks: {question}", agent=agent)
+        add_message(tx, task_home(task), "ask", question, agent=agent, ref=approval_id)
     return approval_id
 
 
@@ -1145,17 +1247,25 @@ def answer_approval(tx: Tx, approval_id: int, answer: str, hold: int = 0) -> App
     `hold` seconds keep the answer from the agent, so you can undo it (`undo_answer`). An
     answer that approves an upgrade goes to the supervisor at once and has no undo."""
     approval = tx.one(
-        f"UPDATE approvals SET answer = :ans, status = 'answered'"
-        f" WHERE id = :i AND status = 'pending' RETURNING {_APPROVAL_COLS}",
+        f"UPDATE approvals SET answer = :ans, status = 'answered', by = 'you',"
+        f" answered = datetime('now') WHERE id = :i AND status = 'pending'"
+        f" RETURNING {_APPROVAL_COLS}",
         Approval,
         ans=answer,
         i=approval_id,
     )
     if approval is None:
         return None
-    add_message(tx, approval.thread, "you", f"Answer to #{approval.id}: {answer}")
     if approval.kind == "permission":
         return approval  # the run that asked is still waiting: it reads the answer itself
+    audit.record(
+        tx,
+        "answer",
+        f"#{approval.id} {approval.question}"[:300],
+        answer[:500],
+        agent=approval.agent,
+        task_id=approval.task_id,
+    )
     upgrade = upgrade_for_approval(tx, approval.id)
     if upgrade is not None and is_yes(answer):
         # The supervisor takes it from here; the agent hears back when the upgrade ends.
@@ -1224,12 +1334,13 @@ def undo_answer(tx: Tx, approval_id: int) -> bool:
             h=HELD,
             t=approval.thread,
         )
-    tx.execute("UPDATE approvals SET status = 'pending', answer = '' WHERE id = :i", i=approval.id)
     tx.execute(
-        "DELETE FROM messages WHERE id = (SELECT max(id) FROM messages WHERE thread = :t"
-        " AND role = 'you' AND body LIKE :b)",
-        t=approval.thread,
-        b=f"Answer to #{approval.id}:%",
+        "UPDATE approvals SET status = 'pending', answer = '', by = '', answered = ''"
+        " WHERE id = :i",
+        i=approval.id,
+    )
+    audit.record(
+        tx, "undo", f"answer to #{approval.id}", approval.answer[:500], agent=approval.agent
     )
     if approval.task_id is not None:
         set_task_status(tx, approval.task_id, "waiting")
@@ -1260,10 +1371,54 @@ def _release_held(tx: Tx, thread: str, until: str | None) -> None:
 def expire_permissions(tx: Tx, thread: str) -> None:
     """The run ended: its open permission questions need no answer any more."""
     tx.execute(
-        "UPDATE approvals SET status = 'expired' WHERE thread = :t AND kind = 'permission'"
-        " AND status = 'pending'",
+        "UPDATE approvals SET status = 'expired', by = 'ended', answered = datetime('now')"
+        " WHERE thread = :t AND kind = 'permission' AND status = 'pending'",
         t=thread,
     )
+
+
+def time_out(tx: Tx, approval_id: int) -> None:
+    """Nobody answered a permission question in `ask_timeout`: it is a no."""
+    tx.execute(
+        "UPDATE approvals SET status = 'expired', by = 'timeout', answered = datetime('now')"
+        " WHERE id = :i AND status = 'pending'",
+        i=approval_id,
+    )
+
+
+def subject(a: Approval) -> str:
+    """What a question is about, in a few words: the command of a permission, else the question."""
+    if a.kind == "permission" and " wants to " in a.question:
+        what = a.question.split(" wants to ", 1)[1].removesuffix("?")
+        return what.removeprefix("run: ")
+    return a.question
+
+
+def ask_outcome(a: Approval, ask_minutes: int = 15) -> tuple[str, str]:
+    """(tone, line) under a question that ended: what you said, or why it ended without you."""
+    if a.status == "answered":
+        answer = a.answer.strip()
+        low = answer.lower()
+        if a.kind != "permission":
+            return "ok", f"You answered: {answer}"
+        if low.startswith("allow for this task"):
+            return "ok", f"You allowed: {subject(a)} (for this task)"
+        if low.startswith("allow") or is_yes(low):
+            return "ok", f"You allowed: {subject(a)} (once)"
+        return "bad", f"You did not allow: {subject(a)}"
+    if a.by == "timeout":
+        return "bad", f"Not allowed (no answer in {ask_minutes} min)"
+    if a.status == "expired":
+        return "muted", "Not answered (the run ended first)"
+    return "muted", ""
+
+
+def approvals_by_id(db: LiteWriter, ids: list[int]) -> dict[int, Approval]:
+    if not ids:
+        return {}
+    marks = ",".join(str(int(i)) for i in set(ids))
+    rows = db.query(f"SELECT {_APPROVAL_COLS} FROM approvals WHERE id IN ({marks})", Approval)
+    return {a.id: a for a in rows}
 
 
 def is_yes(answer: str) -> bool:
@@ -1298,8 +1453,16 @@ def pending_approval_count(db: LiteWriter | Tx, thread: str) -> int:
 _TIMER_COLS = "id, agent, prompt, project, cron, next_due, active, last_fired"
 
 
-def add_timer(tx: Tx, agent: str, prompt: str, cron: str, next_due: str, project: str = "") -> int:
-    return tx.value(
+def add_timer(
+    tx: Tx,
+    agent: str,
+    prompt: str,
+    cron: str,
+    next_due: str,
+    project: str = "",
+    by: str = "you",
+) -> int:
+    timer_id: int = tx.value(
         "INSERT INTO timers (agent, prompt, project, cron, next_due)"
         " VALUES (:a, :p, :proj, :c, :d) RETURNING id",
         a=agent,
@@ -1308,15 +1471,41 @@ def add_timer(tx: Tx, agent: str, prompt: str, cron: str, next_due: str, project
         c=cron,
         d=next_due,
     )
+    audit.record(
+        tx,
+        "timer",
+        f"#{timer_id} added",
+        f"{cron or next_due}: {prompt[:200]}",
+        actor=by,
+        agent=agent,
+    )
+    return timer_id
+
+
+KEEP_DELETED = "-7 days"  # a deleted timer can come back this long
 
 
 def list_timers(db: LiteWriter) -> list[Timer]:
-    return db.query(f"SELECT {_TIMER_COLS} FROM timers ORDER BY active DESC, next_due", Timer)
+    return db.query(
+        f"SELECT {_TIMER_COLS} FROM timers WHERE deleted IS NULL ORDER BY active DESC, next_due",
+        Timer,
+    )
+
+
+def deleted_timers(db: LiteWriter) -> list[Timer]:
+    """Timers deleted in the last 7 days: Undo brings each back."""
+    return db.query(
+        f"SELECT {_TIMER_COLS} FROM timers WHERE deleted >= datetime('now', :k)"
+        " ORDER BY deleted DESC",
+        Timer,
+        k=KEEP_DELETED,
+    )
 
 
 def due_timers(db: LiteWriter, now: str) -> list[Timer]:
     return db.query(
-        f"SELECT {_TIMER_COLS} FROM timers WHERE active = 1 AND next_due <= :now ORDER BY next_due",
+        f"SELECT {_TIMER_COLS} FROM timers WHERE active = 1 AND deleted IS NULL"
+        " AND next_due <= :now ORDER BY next_due",
         Timer,
         now=now,
     )
@@ -1345,8 +1534,33 @@ def set_timer_active(tx: Tx, timer_id: int, active: bool) -> bool:
     )
 
 
-def delete_timer(tx: Tx, timer_id: int) -> bool:
-    return tx.one("DELETE FROM timers WHERE id = :i RETURNING id", int, i=timer_id) is not None
+def delete_timer(tx: Tx, timer_id: int, by: str = "you") -> bool:
+    """A soft delete: the timer stops now and stays 7 days, so Undo can bring it back."""
+    tx.execute("DELETE FROM timers WHERE deleted < datetime('now', :k)", k=KEEP_DELETED)
+    gone = tx.one(
+        "UPDATE timers SET deleted = datetime('now') WHERE id = :i AND deleted IS NULL"
+        " RETURNING id",
+        int,
+        i=timer_id,
+    )
+    if gone is not None:
+        audit.record(tx, "timer", f"#{timer_id} deleted", actor=by)
+    return gone is not None
+
+
+def restore_timer(tx: Tx, timer_id: int) -> bool:
+    """Undo a delete (within 7 days). A schedule whose time passed moves to its next time at
+    the scheduler's next turn: it fires once, not once per missed slot."""
+    back = tx.one(
+        "UPDATE timers SET deleted = NULL WHERE id = :i AND deleted >= datetime('now', :k)"
+        " RETURNING id",
+        int,
+        i=timer_id,
+        k=KEEP_DELETED,
+    )
+    if back is not None:
+        audit.record(tx, "undo", f"timer #{timer_id} restored")
+    return back is not None
 
 
 # Sources: keys already turned into events -----------------------------------------
@@ -1652,6 +1866,7 @@ def hand_over(tx: Tx, task_id: int, agent: str) -> int | None:
         bool(old.origin),
     )
     dismiss_task(tx, old.id)
+    audit.record(tx, "hand", f"task #{old.id} → {agent}", f"new task #{new_id}", task_id=old.id)
     return new_id
 
 

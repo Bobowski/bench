@@ -30,7 +30,7 @@ from stario.datastar.format import SignalValue
 from stario.markup import HtmlElement, SafeString, baked, svg
 from stario.markup.types import Attrs
 
-from app import urls
+from app import system, urls
 from app.avatars import Avatars
 from app.connectors import Connections
 from app.files import workspace_rel
@@ -144,7 +144,19 @@ STATUS = {
     "up-live": ("✓", "Live", "s-ok"),
     "up-failed": ("✕", "Failed", "s-bad"),
     "up-rejected": ("–", "Rejected", "s-muted"),
+    # the audit trail: a permission decision
+    "allow": ("✓", "Allowed", "s-ok"),
+    "deny": ("✕", "Denied", "s-bad"),
+    # budgets
+    "paused": ("⏸", "Paused", "s-warn"),
 }
+
+
+@dataclass(frozen=True, slots=True)
+class _Notice:
+    id: int
+    title: str
+    text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,11 +440,22 @@ def page(title: str, header: HtmlElement, body: HtmlElement) -> HtmlElement:
             body,
             h.Output(
                 {"id": "toast", "role": "status"},
-                data.signals({"_toast": ""}, if_missing=True),
+                # $_undo: a URL that takes the last action back; the toast offers Undo for 8 s.
+                data.signals({"_toast": "", "_undo": ""}, if_missing=True),
                 data.show("$_toast"),
-                data.text("$_toast"),
-                data.effect("$_toast && setTimeout(() => $_toast = '', 4000)"),
+                data.effect(
+                    "$_toast && setTimeout(() => { $_toast = ''; $_undo = '' },"
+                    " $_undo ? 8000 : 4000)"
+                ),
                 data.on("bench-toast", "$_toast = evt.detail", window=True),
+                h.Span(data.text("$_toast")),
+                h.Button(
+                    {"type": "button", "class": "btn small ghost toast-undo"},
+                    data.show("$_undo"),
+                    data.on("click", "@post($_undo); $_toast = ''; $_undo = ''"),
+                    icon("back"),
+                    "Undo",
+                ),
             ),
         ),
     )
@@ -455,8 +478,8 @@ class Chrome:
             d = self.ws.settings().dictation
         except WorkspaceError:
             return None
-        if d.engine == "off":
-            return None
+        if d.engine == "off" or (d.engine == "mac" and not system.is_mac()):
+            return None  # the on-device engine is macOS only: no button that cannot work
         return h.Span(
             {"class": "mic-box"},
             h.Button(
@@ -511,10 +534,19 @@ class Chrome:
     def alerts(self) -> HtmlElement:
         needs = self.needs_you()
         broken = self.connections.counts()["error"] if self.connections else 0
+        bell = self.db.one("SELECT id, title, text FROM notices ORDER BY id DESC LIMIT 1", _Notice)
         return h.Div(
             {"id": "alerts", "class": "alerts"},
             data.init(at.get(urls.ALERTS_LIVE.href())),
-            data.signals({"_needs": needs}),
+            data.signals(
+                {
+                    "_needs": needs,
+                    # The newest notification: the tab shows it once (static/js/notify.js).
+                    "_bell": {"id": bell.id, "title": bell.title, "text": bell.text}
+                    if bell
+                    else {"id": 0, "title": "", "text": ""},
+                }
+            ),
             h.A(
                 {
                     "class": "pill pill-warn",
@@ -545,6 +577,7 @@ class Chrome:
         return h.Header(
             {"class": "topbar"},
             data.effect("app.notify.title($_needs)"),
+            data.effect("app.notify.bell($_bell)"),
             h.A(
                 {"class": "brand", "href": urls.HOME.href(), "aria-label": "Bench home"},
                 h.Span({"class": "mark"}, "B"),

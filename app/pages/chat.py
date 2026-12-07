@@ -20,6 +20,7 @@ from stario import App, Context, Writer, classes, h
 from stario.datastar import SSE, at, data, literal, read_signals
 from stario.markup import HtmlElement
 
+from app import audit
 from app import data as db_
 from app.avatars import state_of
 from app.data import (
@@ -27,6 +28,7 @@ from app.data import (
     CHAT,
     ME,
     SIDEBAR_CHANGES,
+    Approval,
     Item,
     Message,
     Task,
@@ -54,7 +56,7 @@ from app.layout import (
     you,
 )
 from app.pages.output import attached_note, message_actions
-from app.pages.rail import due_time, remind_menu, render_rail
+from app.pages.rail import due_time, remind_ask_minutes, remind_menu, render_ask, render_rail
 from app.prompts import external_block
 from app.sources import transcript
 from app.text import fence_pastes, is_binary, size
@@ -223,6 +225,7 @@ class Talk:
         item_ids = [int(m.body) for m in rows if m.role == "item" and m.body.isdecimal()]
         items = db_.items_by_id(self.db, item_ids)
         task_ids += [i.task_id for i in items.values() if i.task_id]
+        asks = db_.approvals_by_id(self.db, [m.ref for m in rows if m.role == "ask" and m.ref])
         return render_messages(
             place,
             rows,
@@ -233,6 +236,7 @@ class Talk:
             settings,
             self.chrome,
             view,
+            asks,
         )
 
     def sidebar(self, current: str, settings: Settings) -> HtmlElement:
@@ -417,6 +421,7 @@ class Talk:
             return
 
         def again(tx) -> None:
+            audit.record(tx, "retry", f"chat with {agent}", last.body[:200], agent=agent)
             db_.add_message(tx, thread, "system", "Trying again.", agent=agent)
             db_.add_event(tx, agent, thread, "message", last.body, source="you")
 
@@ -745,11 +750,17 @@ def render_messages(
     settings: Settings,
     ui: Chrome,
     view: View | None = None,
+    asks: dict[int, Approval] | None = None,
 ) -> HtmlElement:
     view = view or View()
+    asks = asks or {}
+    minutes = remind_ask_minutes(settings)
 
     def one(m: Message) -> HtmlElement | None:
         key = f"m{m.id}"  # an id keeps a row in place when the stream repaints the list
+        if m.role == "ask":
+            a = asks.get(m.ref or 0)
+            return render_ask(a, ui, key=key, ask_minutes=minutes) if a else None
         if m.role == "task" and m.body.isdecimal():
             t = tasks.get(int(m.body))
             return render_task_card(t, counts, ui, key) if t else None
@@ -883,8 +894,7 @@ def render_message(
                 ],
                 key=key,
             )
-        state = "waiting" if m.body.startswith("asks:") else "idle"
-        mark = ui.av(m.agent, state, AV.sm) if m.agent else icon("activity")
+        mark = ui.av(m.agent, "idle", AV.sm) if m.agent else icon("activity")
         return h.P(
             {"id": key} if key else {},
             {"class": "msg-line"},

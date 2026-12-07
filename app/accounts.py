@@ -32,7 +32,7 @@ from litewriter import LiteWriter, Tx
 from stario import App, Relay
 from stario.json import dumps, loads
 
-from app import oauth
+from app import audit, oauth
 from app.mcpaccess import McpGrant
 from app.oauth import AuthServer, OAuthError, Pending, Registration, Token
 from app.workspace import Agent, Settings, Workspace, WorkspaceError
@@ -347,6 +347,7 @@ class Accounts:
         if not SERVER_NAME.match(name):
             raise OAuthError("A server name is letters, digits, '.', '_' and '-' (up to 64).")
         found = await oauth.discover(url.strip())
+        await self.db.write(audit.record, "account", mcp_id(name), f"added {url.strip()}"[:300])
         old = get_row(self.db, mcp_id(name))
         keep = agents or (old.agents if old else ())
         if not found.needs_auth:
@@ -413,6 +414,7 @@ class Accounts:
     async def sign_in(self, account_id: str) -> dict[str, str]:
         """Start a sign-in. Returns {"url": ...} to open, or for GitHub's device flow
         {"url": ..., "code": ...}."""
+        await self.db.write(audit.record, "account", account_id, "sign-in started")
         if account_id == "graph":
             return {"url": await self.start_graph()}
         if account_id == "github":
@@ -557,6 +559,7 @@ class Accounts:
             detail="",
         )
         await self.db.write(upsert, done)
+        await self.db.write(audit.record, "account", done.id, "signed in")
         self.changed()
         return done
 
@@ -667,6 +670,7 @@ class Accounts:
             await asyncio.to_thread(save_secret, self.ws, account_id, secret)
         if get_row(self.db, account_id) is not None:
             await self.db.write(set_status, account_id, "signed-out", "", "")
+        await self.db.write(audit.record, "account", account_id, "signed out")
         self.changed()
         return revoked
 
@@ -674,6 +678,7 @@ class Accounts:
         await self.sign_out(account_id)
         await asyncio.to_thread(drop_secret, self.ws, account_id)
         await self.db.write(delete_row, account_id)
+        await self.db.write(audit.record, "account", account_id, "removed")
         self.changed()
 
     async def set_agents(self, account_id: str, agents: tuple[str, ...]) -> None:
@@ -684,4 +689,7 @@ class Accounts:
         if s is not None and (bad := [a for a in agents if a not in s.agents]):
             raise OAuthError(f"no agent {', '.join(bad)}")
         await self.db.write(upsert, replace(acct, agents=agents))
+        await self.db.write(
+            audit.record, "account", account_id, "who: " + (", ".join(agents) or "every agent")
+        )
         self.changed()

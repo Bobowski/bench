@@ -24,7 +24,7 @@ from litewriter import LiteWriter, Tx
 from stario import App, Context, Handler, Writer
 from stario.json import loads
 
-from app import configure, data, repos, urls
+from app import audit, configure, data, repos, urls
 from app.accounts import Account, Accounts, resolve
 from app.connectors import Connections
 from app.data import CHAT, task_thread
@@ -171,6 +171,7 @@ class Api:
             (urls.API_TASK, self.task),
             (urls.API_TASK_CANCEL, self.task_cancel),
             (urls.API_TASK_RETRY, self.task_retry),
+            (urls.API_TASK_RESTORE, self.task_restore),
             (urls.API_CLEAN, self.clean),
             (urls.API_WATCH, self.watch),
             (urls.API_TASK_DIFF, self.task_diff),
@@ -186,6 +187,7 @@ class Api:
             (urls.API_TIMERS, self.timers),
             (urls.API_TIMER_NEW, self.timer_new),
             (urls.API_TIMER_DELETE, self.timer_delete),
+            (urls.API_TIMER_RESTORE, self.timer_restore),
             (urls.API_EVENT_NEW, self.event_new),
             (urls.API_RUN_LOG, self.run_log),
             (urls.API_HEALTH, self.health),
@@ -201,6 +203,7 @@ class Api:
             (urls.API_ACCOUNT_LOGOUT, self.account_logout),
             (urls.API_MCP_ADD, self.mcp_add),
             (urls.API_MCP_TOKEN, self.mcp_token),
+            (urls.API_AUDIT, self.audit),
         ):
             app.add(route, self._wrap(fn), middleware=guard)
 
@@ -277,7 +280,22 @@ class Api:
         after_raw = c.req.query.get("after", "0")
         after = int(after_raw) if after_raw.isdecimal() else 0
         rows = data.list_messages(self.db, thread, limit=100, after=after)
-        reply(w, {"messages": [asdict(m) for m in rows]})
+        reply(w, {"messages": self._with_answers(rows)})
+
+    def _with_answers(self, rows: list[data.Message]) -> list[dict[str, Any]]:
+        """Messages as dicts; a question also says how it ended ("You allowed: npm test")."""
+        asks = data.approvals_by_id(self.db, [m.ref for m in rows if m.role == "ask" and m.ref])
+        try:
+            minutes = max(1, int(self.ws.settings().ask_timeout // 60))
+        except WorkspaceError:
+            minutes = 15
+        out: list[dict[str, Any]] = []
+        for m in rows:
+            d: dict[str, Any] = asdict(m)
+            if (a := asks.get(m.ref or 0)) is not None:
+                d["answer"] = data.ask_outcome(a, minutes)[1]
+            out.append(d)
+        return out
 
     # Tasks ------------------------------------------------------------------
 
@@ -372,7 +390,7 @@ class Api:
             w,
             {
                 "task": asdict(task),
-                "messages": [asdict(m) for m in data.list_messages(self.db, thread)],
+                "messages": self._with_answers(data.list_messages(self.db, thread)),
                 "approvals": [asdict(a) for a in data.list_approvals(self.db, "pending", thread)],
                 "runs": [asdict(r) for r in data.list_runs(self.db, thread, limit=10)],
                 "progress": self.ws.read(f"tasks/{task.id}.md"),
@@ -399,15 +417,43 @@ class Api:
 
     async def task_cancel(self, c: Context, w: Writer) -> None:
         self._may_steer(c, _id(c), "cancel")
-        ids = await self.engine.cancel(_id(c))
+        ids = await self.engine.cancel(_id(c), _who(c).agent)
         if not ids:
             raise BadRequest("no open task with that id", 404)
         reply(w, {"ok": True, "cancelled": ids})
 
+    async def audit(self, c: Context, w: Writer) -> None:
+        _owner(c, "read the audit trail")
+        q = c.req.query
+        try:
+            since = audit.since_stamp(q.get("since", "7d"))
+        except ValueError as e:
+            raise BadRequest(str(e)) from e
+        kind = q.get("kind", "")
+        if kind and kind not in audit.KINDS:
+            raise BadRequest(f"kind is one of: {', '.join(audit.KINDS)}")
+        rows = audit.entries(self.db, since=since, kind=kind, agent=q.get("agent", ""), limit=5000)
+        reply(w, {"entries": audit.as_dicts(rows)})
+
+    async def task_restore(self, c: Context, w: Writer) -> None:
+        _owner(c, "restore a cancelled task")
+        ids = await self.db.write(data.restore_task, _id(c))
+        if not ids:
+            raise BadRequest("no cancelled task with that id", 404)
+        self.engine.wake()
+        reply(w, {"ok": True, "restored": ids})
+
+    async def timer_restore(self, c: Context, w: Writer) -> None:
+        _owner(c, "restore a deleted timer")
+        if not await self.db.write(data.restore_timer, _id(c)):
+            raise BadRequest("no timer deleted in the last 7 days with that id", 404)
+        self.engine.wake()
+        reply(w, {"ok": True})
+
     async def task_retry(self, c: Context, w: Writer) -> None:
         task_id = _id(c)
         self._may_steer(c, task_id, "retry")
-        if not await self.db.write(data.retry_task, task_id):
+        if not await self.db.write(data.retry_task, task_id, _who(c).agent):
             raise BadRequest("that task is running or waiting, or does not exist", 409)
         self.engine.wake()
         reply(w, {"ok": True, "task": task_id})
@@ -639,7 +685,9 @@ class Api:
             due = next_time(cron, now) if cron else parse_when(when, now)
         except ScheduleError as e:
             raise BadRequest(str(e)) from e
-        timer_id = await self.db.write(data.add_timer, agent, prompt, cron, iso(due), project)
+        timer_id = await self.db.write(
+            data.add_timer, agent, prompt, cron, iso(due), project, caller
+        )
         self.engine.wake()
         reply(w, {"timer": timer_id, "next_due": iso(due)}, 201)
 
@@ -649,7 +697,7 @@ class Api:
             timer = next((t for t in data.list_timers(self.db) if t.id == _id(c)), None)
             if timer is not None and timer.agent != caller.agent:
                 raise BadRequest("only the user may delete another agent's timer", 403)
-        if not await self.db.write(data.delete_timer, _id(c)):
+        if not await self.db.write(data.delete_timer, _id(c), caller.agent):
             raise BadRequest("no such timer", 404)
         self.engine.wake()
         reply(w, {"ok": True})
@@ -739,6 +787,14 @@ class Api:
                 tx, task_id, caller, ref, "approval" if needs_yes else "requested", approval_id
             )
             data.set_upgrade(tx, upgrade_id, "approval" if needs_yes else "requested", sha)
+            audit.record(
+                tx,
+                "upgrade",
+                f"{ref} ({sha[:8]})",
+                "waits for your yes" if needs_yes else "requested",
+                actor=caller,
+                task_id=task_id,
+            )
             return upgrade_id, approval_id
 
         upgrade_id, approval_id = await self.db.write(write)

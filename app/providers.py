@@ -260,6 +260,12 @@ OWNER_COMMANDS = (
     # Claude Code's headersHelper runs `bench mcp-token` outside the agent's tools; an agent
     # never runs it itself (it would print a token into the conversation).
     "mcp-token",
+    # pass 3: the audit trail, backups, the background service, live CLI checks
+    "audit",
+    "backup",
+    "restore",
+    "service",
+    "doctor",
 )
 # git options that set config or the programs git runs: `-c core.pager=...` runs a program.
 GIT_DENIED_OPTIONS = ("-c", "--config-env", "--exec-path")

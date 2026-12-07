@@ -28,7 +28,14 @@ from app.layout import (
     you,
 )
 from app.pages.chat import render_item, render_message, render_task_card
-from app.pages.rail import remind_menu, render_approval, render_failed, render_held, render_task_row
+from app.pages.rail import (
+    remind_menu,
+    render_approval,
+    render_ask,
+    render_failed,
+    render_held,
+    render_task_row,
+)
 from app.pages.tasks import render_row
 from app.urls import DESIGN, SETUP
 from app.workspace import Settings, WorkspaceError
@@ -108,7 +115,7 @@ def render_design(ui: Chrome, agents: list[str], settings: Settings | None = Non
     )  # fmt: skip
     permission = Approval(
         9002, 42, other, "task:42", f"{other} wants to run: npm test",
-        '["Allow", "Allow for this task", "Deny"]', "", "pending", now, kind="permission",
+        '["Allow once", "Allow for this task", "Deny"]', "", "pending", now, kind="permission",
     )  # fmt: skip
     return h.Div(
         back(SETUP.href(query={"tab": "bench"}), "Settings"),
@@ -132,6 +139,11 @@ def render_design(ui: Chrome, agents: list[str], settings: Settings | None = Non
                 render_message(Message(3, "chat", "system", other, "started task #42.", now), ui),
                 render_approval(question, ui),
                 render_approval(permission, ui),
+                render_ask(
+                    replace(permission, id=9005, status="answered", answer="Allow for this task"),
+                    ui,
+                ),
+                render_ask(replace(permission, id=9006, status="expired", by="timeout"), ui),
                 render_failed(sample_task("failed", 39, "Deploy the docs"), ui, agents),
                 render_held(Held(9003, other, "Which branch?", "main"), ui),
                 render_task_card(sample_task("running"), {42: (1, 3)}, ui),
@@ -143,9 +155,9 @@ def render_design(ui: Chrome, agents: list[str], settings: Settings | None = Non
             "answer. Red ink: a refusal. Dashed: write your own. Quiet: a way out.",
             h.Div(
                 {"class": "replies", "style": "justify-content: flex-start"},
-                h.Button({"type": "button", "class": "reply main"}, "Yes, once"),
-                h.Button({"type": "button", "class": "reply"}, "Yes, for this task"),
-                h.Button({"type": "button", "class": "reply no"}, "No"),
+                h.Button({"type": "button", "class": "reply main"}, "Allow once"),
+                h.Button({"type": "button", "class": "reply"}, "Allow for this task"),
+                h.Button({"type": "button", "class": "reply no"}, "Deny"),
                 h.Button({"type": "button", "class": "reply write"}, "Write an answer…"),
                 h.Button({"type": "button", "class": "reply quiet"}, "Put away"),
                 h.Button({"type": "button", "class": "reply is-busy"}, "Sending"),

@@ -17,6 +17,7 @@ from app.guard import guard, open_page
 from app.layout import ASSETS, FONT_FILES, Chrome
 from app.notify import Notifier
 from app.pages.accounts import CallbackPage
+from app.pages.activity import ActivityPage
 from app.pages.branches import BranchesPage
 from app.pages.chat import ChatPage, LogPage, Talk
 from app.pages.design import DesignPage
@@ -49,7 +50,7 @@ async def bootstrap(app: App, span: Span):
                 release=config.bench_release,
                 connections=connections,
                 accounts=accounts,
-                notifier=Notifier(ws) if config.bench_engine else None,
+                notifier=Notifier(ws, db) if config.bench_engine else None,
                 db_path=config.db_path,
             )
             app.use("/", guard(ws, db, config.stario_port), same_origin(), security_headers())
@@ -79,6 +80,7 @@ async def bootstrap(app: App, span: Span):
             BranchesPage(ws, db, chrome, engine).register(app)
             OutputPage(ws, db, chrome).register(app)
             SearchPage(ws, db, chrome).register(app)
+            ActivityPage(db).register(app)
             DesignPage(chrome).register(app)
             SetupPage(
                 ws, db, engine, config.bench_supervised, connections, relay, chrome, accounts

@@ -9,7 +9,7 @@ from stario import App, Context, Writer, classes, h
 from stario.datastar import SSE, at, data, read_signals
 from stario.markup import HtmlElement
 
-from app import tomledit
+from app import audit, tomledit
 from app.files import IMAGES
 from app.layout import AV, Chrome, busy, icon, markdown
 from app.urls import MEMORY, SAVE_FILE, VIEW
@@ -80,6 +80,7 @@ class MemoryPage:
             except WorkspaceError as e:
                 SSE(w).patch_signals({"_toast": f"Not saved: {e}"})
                 return
+            await self.chrome.db.write(audit.record, "settings", "bench.toml", "edited in Files")
             SSE(w).navigate(MEMORY.href(query={"path": rel}))
             return
         await asyncio.to_thread(_write, path, content)
