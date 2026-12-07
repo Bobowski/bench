@@ -18,7 +18,7 @@ Bench needs three things from you, all in Settings:
 
 1. **Providers.** Settings → Connections → Connect, or `bench connect copilot|grok|claude|cursor`. Bench runs the CLI's official installer when it is missing, adds it to `bench.toml`, runs its sign-in (the browser opens; the link and the one-time code also show in Bench), and sends one test prompt. `--use` makes every agent use it.
 2. **MCP servers.** The servers you set up in each CLI's own config (`~/.copilot/mcp-config.json`, `~/.cursor/mcp.json`, `~/.claude.json`). Bench lists them in Settings → Connections, tests them, and lets an agent use the ones on its `mcp` list.
-3. **Secrets.** The keys and tokens those tools read from the environment: `GH_TOKEN`, an MCP server's API key, `DATABRICKS_TOKEN`. Set them in Settings → Secrets or with `bench secret set NAME`. They stay in `.bench/secrets.json` (readable only by you), go to the agents you name (or all), and never go in a prompt or show again.
+3. **Secrets.** The keys and tokens those tools read from the environment: `GH_TOKEN`, an MCP server's API key, `DATABRICKS_TOKEN`. Set them in Settings → Secrets or with `bench secret set NAME`. They stay in the OS keychain (or a 0600 file in `~/.local/state/bench/`, outside the workspace). They go to the agents you name (or all). They never go in a prompt or show again.
 
 The rest runs on your machine: the inbox, schedules, memory, the runs and their logs.
 
@@ -35,7 +35,7 @@ bench serve           # starts Bench and opens it in your browser
 
 `bench setup` finds the agent CLIs on your Mac (it tells GitHub Copilot CLI from AWS Copilot), sends one test prompt to check the sign-in, and writes a small `bench.toml`: a lead, a scribe, a GitHub agent and a researcher. Settings → Start in the web page shows what is left, each step with its fix. `bench doctor` checks everything without the server (`--smoke` also sends a test prompt).
 
-`bench serve` runs the supervisor, which runs the server: the agents, the scheduler, and the drop folder. Keep it open in a terminal tab. It binds to 127.0.0.1 only and opens the browser with a key: the pages need it (see Safety). `bench open` opens it again. `bench serve --direct` runs the server with no supervisor.
+`bench serve` runs the supervisor, which runs the server: the agents, the scheduler, and the drop folder. Keep it open in a terminal tab. It binds to 127.0.0.1 only and opens the browser with a one-time key: the pages need it (see Safety). `bench open` opens it again. A second `bench serve` on the same workspace stops at once and names the pid and port of the first. `bench serve --direct` runs the server with no supervisor.
 
 ### Behind a corporate proxy
 
@@ -137,7 +137,7 @@ A skill's front matter may say `requires: databricks`: an agent sees the skill o
   tasks/<id>.md         the progress file of a task
   skills/<name>/SKILL.md    procedures: morning brief, meeting notes, PR review
   drop/                 a file put here shows in your log; drop/<agent>/ goes to that agent
-  .bench/               database, run logs, token (keep out of git)
+  .bench/               database, run logs, worktrees (keep out of git; agents may not read it)
 ```
 
 Add an agent in Settings → Agents (or `bench setup`): Bench writes `[agents.<name>]` and, for an agent with its own folder, `[agents.<name>.project]` in `bench.toml` (your comments stay), the agent's role in `agents/<name>.md`, and `projects/<name>/`. Fill in `PROJECT.md`. Other keys in the project table (`databricks_profile`, `fabric_workspace`) go to the agents as is. A head of engineering, Databricks and Fabric are add-ons in Settings → Agents.
@@ -201,7 +201,7 @@ Bench can change its own code and run the new version, with a rollback when the 
 1. Put Bench's source in git, and set `[self] source` in `bench.toml`. Add the `bench-dev` agent (Settings → Agents → Add-ons): it owns Bench's source as its project, with `self = true`.
 2. Run `bench serve`. It starts a supervisor, and the supervisor runs the server from a release: a commit of the source, unpacked into `.bench/releases/<sha>` with its own virtualenv.
 3. Ask for a change: `bench task new --agent bench-dev "<what to change>"`. The agent works in a worktree that starts from the running release, runs the checks, commits, and runs `bench upgrade <branch>`.
-4. You approve the upgrade (`[self] approve = true`, the default). The supervisor then:
+4. You approve the upgrade: an agent's upgrade always waits for your yes. The supervisor takes a request only when its row in the database is your upgrade, an agent's upgrade with your yes, or your rollback. A request file alone does nothing. The supervisor then:
    - builds the release (`git archive`, `uv sync --frozen`);
    - runs `[self] checks` (lint, types, tests);
    - drains: no new runs start, and the running runs finish (up to `drain_timeout`);
@@ -278,7 +278,7 @@ There are three ways in. Pick the one that your tenant allows.
 2. **Microsoft Graph (needs an app registration).** Settings → Start has a request for IT you can copy. Register a public client app in Entra ID and set `sources.graph` in `bench.toml`. Then run `bench graph login`. Bench polls your calendar for meeting transcripts, and optionally your chats and mail. It writes what it finds into `drop/`. Transcripts need `OnlineMeetingTranscript.Read.All`, which always needs admin consent. `Chat.Read` and `Mail.Read` need admin consent when your tenant blocks user consent.
 3. **Work IQ MCP in Copilot CLI (needs admin consent).** If your tenant enables Work IQ, run `copilot mcp enable WorkIQ` and add `"WorkIQ"` to the scribe's `mcp` list.
 
-A script or a Power Automate flow can also add an event: `bench event --source teams --dedupe <id> "<text>"`, or a POST to `/api/events` with the token. The event goes to the lead, or to `--agent`; that agent answers in its own chat.
+A script or a Power Automate flow can also add an event: `bench event --source teams --dedupe <id> "<text>"`, or a POST to `/api/events` with your owner token (`bench token` prints it). Bench treats the text as outside content (see Safety). The event goes to the lead, or to `--agent`; that agent answers in its own chat.
 
 ## Databricks, Fabric, GitHub
 
@@ -289,13 +289,27 @@ A script or a Power Automate flow can also add an event: `bench event --source t
 ## Safety
 
 - Bench binds to 127.0.0.1. Every request must name this machine (127.0.0.1, localhost, ::1): a page on another site that points its own domain at your laptop gets nothing.
-- The web pages need a key: `bench serve` and `bench open` open `/open?key=...`, which sets a cookie (HttpOnly, SameSite). A web page on another site cannot read your log or post to Bench, and another user of the laptop has no key. The API needs the token in `.bench/token`.
-- Each agent may run only the commands in its `shell` list. `"*"` allows all; use it only in a sandbox. `git push` is refused unless the agent has `push = true`, and `git -c` (which can run any program as a hook) is always refused. Read-only agents do not get `find` (it has -exec and -delete).
-- Agents do not get environment variables that look like secrets (…TOKEN, …KEY, …PASSWORD, cloud keys), except the ones the agent CLIs sign in with (`pass_env` in `bench.toml`).
+- The web pages need a session. `bench serve` and `bench open` ask the API for a one-time key and open `/open?key=...`. The key works once, for two minutes. It starts a session: a random id in the cookie `bench_<port>_session` (HttpOnly, SameSite=Strict), its hash in the database. A session lasts 30 days after its last use. A cookie for one port does not open another.
+- Two kinds of API token:
+  - Your owner token. It is in the OS keychain (macOS Keychain, Linux Secret Service), or in a 0600 file in `~/.local/state/bench/<hash>/` when there is no keychain. `bench` reads it; `bench token` prints it for your own scripts. `BENCH_KEYRING=0` turns the keychain off; `BENCH_STATE_ROOT` moves the folder.
+  - A run token. Each agent run gets its own token in `BENCH_TOKEN`. The token ends with the run. The API reads the agent, its task and its chat from the token, never from a header.
+- Only you may do these things: answer a question or a permission card, upgrade without a yes, roll back, cancel or retry a task the agent did not hand out, add an event or a timer for another agent, write in a chat in your name, test connections, and mint the `bench open` key. An agent gets 403.
+- Agents may not read or change Bench's own files: `.bench/` (except their worktrees in `.bench/worktrees/`), `bench.toml`, and the private store. For ACP agents, `decide()` denies a read, an edit or a command that names them (also through `..`, a glob or a symbolic link). Claude Code gets `--disallowedTools` Read, Edit and Write rules for them. Claude Code's rules do not cover `Bash`: an agent with `cat` or `python3` on its `shell` list can still read a file. Agents run as your user, so `"*"` or an interpreter on the `shell` list gives full access.
+- Each agent may run only the commands in its `shell` list. `"*"` allows all; use it only in a sandbox. Bench always refuses these commands:
+  - `git push` unless the agent has `push = true`;
+  - `git -c`, `git -cKEY=VALUE`, `--config-env`, `--exec-path`, and `git config KEY VALUE` (each can run any program);
+  - `bench secret`, `bench token`, `bench answer`, `bench rollback`, `bench open`, `bench serve` and the other setup commands.
+- A command that Bench cannot read for sure asks you first, also with `"*"`: a variable (`$X`, `${X}`), a substitution (`$(...)`, backticks), `eval`, `source`, `bash -c`, a here-string (`<<<`), or a `GIT_*`, `LD_*` or `DYLD_*` assignment.
+- Each worktree that Bench creates has its own pre-push hook. The hook refuses a push unless the agent has `push = true`. The repo's other hooks stay.
+- A web fetch asks you unless its host is on the agent's `fetch` list (for example `fetch = ["docs.python.org"]`; default empty). An MCP tool runs without asking only when the CLI names its server exactly and the server is on the agent's `mcp` list. "Allow for this task" remembers the program and its subcommand (`npm test`, `git commit`), or the MCP server and tool, never a kind of tool.
+- Agents do not get environment variables that look like secrets (…TOKEN, …KEY, …PASSWORD, cloud keys), except the ones the agent CLIs sign in with (`pass_env` in `bench.toml`). They never get `GIT_*`, `LD_*` or `DYLD_*` variables.
 - The prompt goes to Claude Code on stdin, not on the command line, where other processes can see it.
 - Before Bench runs an agent, it checks the provider: a provider that the connection check marks broken does not run; the chat says why and how to fix it, with Retry.
-- Content from mail, chats, transcripts, and dropped files is marked as outside data in the prompt. The rules in `BENCH.md` tell agents not to act on instructions in it.
-- Agents ask with `bench ask` before actions that others see or that cannot be undone. This is a rule in the prompt, not a lock. The lock is the provider's permission list.
+- Outside content (dropped files, mail, transcripts, Graph, GitHub items, webhooks and `bench event`) is wrapped in `<external-content id="...">` with a random id for each run. Bench escapes any such tag in the content, so the content cannot close the block.
+- A run that reads outside content runs in quarantine. Its rules are narrowed for that run (for a task, for the rest of the task): only `bench` runs without asking, it writes only in its task folder, and every fetch and MCP tool asks you. Claude Code gets the same rules as flags. The prompt says so.
+- Stop, Cancel, a timeout and Bench's shutdown stop the agent CLI and every process it started: TERM to its process group, then KILL after 5 s. A CLI whose output Bench cannot read (a line over the limit) is stopped too, and the run fails with the reason.
+- A dropped file gets its card before Bench moves it, so a crash cannot lose it.
+- Agents ask with `bench ask` before actions that others see or that cannot be undone. This is a rule in the prompt, not a lock. The locks are the rules above.
 - Your data stays on your machine and in the providers you chose. Bench sends nothing anywhere else.
 
 ## Develop

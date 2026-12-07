@@ -60,7 +60,7 @@ async def test_a_message_goes_where_you_point_it(client, home):
 
 
 async def test_a_task_handed_out_in_a_chat_reports_there(client, home):
-    headers = {**auth(home, agent="lead"), "X-Bench-Thread": "chat"}
+    headers = auth(home, agent="lead", thread="chat")
     r = await client.post(
         API_TASK_NEW.href(), json={"agent": "github", "brief": "Review PR 9"}, headers=headers
     )

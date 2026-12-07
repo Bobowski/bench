@@ -1,12 +1,21 @@
 """The JSON API under /api: the `bench` CLI, the agents, and your scripts use it.
 
-Every call sends `Authorization: Bearer <token>` (the token is in `.bench/token`). An agent run
-also sends `X-Bench-Agent` and `X-Bench-Task` from its environment, so Bench knows who
-delegates and who asks. A browser page on another site cannot read the token, so it cannot
-call the API.
+Every call sends `Authorization: Bearer <token>`. The token says who calls:
+
+- Your owner token (in the OS keychain, or a 0600 file outside the workspace; `bench` reads
+  it): the caller is you. Your scripts may name a task and a chat (`X-Bench-Task`,
+  `X-Bench-Thread`).
+- A run token: each agent run gets its own in BENCH_TOKEN, and it ends with the run. The
+  caller is that run's agent, task and chat, from the token. Headers do not change them.
+
+Some calls are yours only: answering a question, an upgrade without your yes, a rollback,
+cancelling or retrying a task the agent did not hand out, an event or a timer for another
+agent, a message in your name, testing connections, the `bench open` key. A browser page on
+another site cannot read a token, so it cannot call the API.
 """
 
 import hmac
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, cast
@@ -18,7 +27,9 @@ from stario.json import loads
 from app import data, repos, urls
 from app.connectors import Connections
 from app.data import CHAT, task_thread
-from app.engine import Engine
+from app.engine import Engine, token_digest
+from app.guard import mint_open_key
+from app.prompts import external_block
 from app.schedule import ScheduleError, iso, next_time, parse_when
 from app.text import fence_pastes
 from app.workspace import WORKER, Settings, Workspace, WorkspaceError
@@ -37,18 +48,66 @@ def reply(w: Writer, payload: dict[str, Any], status: int = 200) -> None:
     w.json(cast(Any, payload), status)
 
 
-def require_token(ws: Workspace):
+@dataclass(frozen=True, slots=True)
+class Caller:
+    """Who calls the API: you (the owner token) or one agent run (its run token)."""
+
+    agent: str  # "you" for the owner
+    task_id: int | None = None
+    thread: str = ""
+    run_id: int | None = None
+
+    @property
+    def owner(self) -> bool:
+        return self.agent == "you"
+
+
+CALLER: ContextVar[Caller | None] = ContextVar("bench_caller", default=None)
+
+
+def identify(ws: Workspace, db: LiteWriter, sent: str, headers: Any) -> Caller | None:
+    """The caller of a token, or None for a wrong one. Only you may name a task or a chat in
+    headers; an agent's come from its run token."""
+    if not sent:
+        return None
+    if hmac.compare_digest(sent, ws.token()):
+        raw = str(headers.get("x-bench-task", "")).strip()
+        thread = str(headers.get("x-bench-thread", "")).strip()
+        return Caller("you", int(raw) if raw.isdecimal() else None, thread)
+    row = data.get_run_token(db, token_digest(sent))
+    if row is None:
+        return None
+    return Caller(row.agent, row.task_id, row.thread, row.run_id)
+
+
+def require_token(ws: Workspace, db: LiteWriter):
     def middleware(inner: Handler) -> Handler:
         async def handler(c: Context, w: Writer) -> None:
             sent = c.req.headers.get("authorization", "").removeprefix("Bearer ").strip()
-            if not sent or not hmac.compare_digest(sent, ws.token()):
-                reply(w, {"error": "missing or wrong token (see .bench/token)"}, 401)
+            caller = identify(ws, db, sent, c.req.headers)
+            if caller is None:
+                reply(w, {"error": "missing or wrong token (run `bench open` once)"}, 401)
                 return
+            CALLER.set(caller)
             await inner(c, w)
 
         return handler
 
     return middleware
+
+
+def _who(c: Context) -> Caller:
+    caller = CALLER.get()
+    if caller is None:  # the middleware sets it on every /api route
+        raise BadRequest("missing or wrong token", 401)
+    return caller
+
+
+def _owner(c: Context, what: str) -> Caller:
+    caller = _who(c)
+    if not caller.owner:
+        raise BadRequest(f"only the user may {what}; an agent asks with `bench ask`", 403)
+    return caller
 
 
 async def _body(c: Context) -> dict[str, Any]:
@@ -77,10 +136,9 @@ def _text(body: dict[str, Any], key: str, required: bool = True, limit: int = 10
 
 
 def _caller(c: Context) -> tuple[str, int | None]:
-    """The agent that calls (or 'you') and the task it works on."""
-    agent = c.req.headers.get("x-bench-agent", "").strip() or "you"
-    raw = c.req.headers.get("x-bench-task", "").strip()
-    return agent, int(raw) if raw.isdecimal() else None
+    """The agent that calls (or 'you') and the task it works on: from the token."""
+    caller = _who(c)
+    return caller.agent, caller.task_id
 
 
 def _id(c: Context) -> int:
@@ -99,7 +157,7 @@ class Api:
     connections: Connections | None = None
 
     def register(self, app: App) -> None:
-        guard = [require_token(self.ws)]
+        guard = [require_token(self.ws, self.db)]
         for route, fn in (
             (urls.API_STATUS, self.status),
             (urls.API_SAY, self.say),
@@ -134,6 +192,7 @@ class Api:
             (urls.API_CONNECTIONS, self.connections_list),
             (urls.API_CONNECTIONS_REFRESH, self.connections_refresh),
             (urls.API_CONNECTION_TEST, self.connection_test),
+            (urls.API_OPEN_KEY, self.open_key),
         ):
             app.add(route, self._wrap(fn), middleware=guard)
 
@@ -176,6 +235,7 @@ class Api:
     # Chat -------------------------------------------------------------------
 
     async def say(self, c: Context, w: Writer) -> None:
+        _owner(c, "write in a chat in the user's name")
         body = await _body(c)
         text = _text(body, "text")
         settings = self.ws.settings()
@@ -193,7 +253,7 @@ class Api:
         text = _text(body, "text", limit=4000)
         agent, task_id = _caller(c)
         prefix = f"#{task_id} " if task_id else ""
-        thread = c.req.headers.get("x-bench-thread", "").strip()
+        thread = _who(c).thread
         if not data.is_talk(thread):  # a task: the update shows where the task started too
             thread = data.task_home(data.get_task(self.db, task_id) if task_id else None)
         await self.db.write(data.add_message, thread, "agent", f"{prefix}{text}", agent)
@@ -259,7 +319,7 @@ class Api:
         if data.count_open_tasks(self.db) >= settings.max_open_tasks:
             raise BadRequest(f"{settings.max_open_tasks} tasks are open (max_open_tasks)", 409)
         # A task handed out in a chat or in your log reports back there.
-        origin = c.req.headers.get("x-bench-thread", "").strip()
+        origin = _who(c).thread
         origin = origin if parent_id is None and data.is_talk(origin) else ""
         task_id = await self.db.write(
             data.add_task,
@@ -310,7 +370,25 @@ class Api:
             },
         )
 
+    def _may_steer(self, c: Context, task_id: int, what: str) -> None:
+        """You may steer any task; an agent only one it handed out, or a subtask of its own
+        task."""
+        caller = _who(c)
+        if caller.owner:
+            return
+        task = data.get_task(self.db, task_id)
+        if task is None:
+            raise BadRequest("no such task", 404)
+        own = task.requested_by == caller.agent or (
+            caller.task_id is not None and caller.task_id in data.ancestors(self.db, task.id)
+        )
+        if not own:
+            raise BadRequest(
+                f"only the user may {what} a task that {caller.agent} did not hand out", 403
+            )
+
     async def task_cancel(self, c: Context, w: Writer) -> None:
+        self._may_steer(c, _id(c), "cancel")
         ids = await self.engine.cancel(_id(c))
         if not ids:
             raise BadRequest("no open task with that id", 404)
@@ -318,12 +396,14 @@ class Api:
 
     async def task_retry(self, c: Context, w: Writer) -> None:
         task_id = _id(c)
+        self._may_steer(c, task_id, "retry")
         if not await self.db.write(data.retry_task, task_id):
             raise BadRequest("that task is running or waiting, or does not exist", 409)
         self.engine.wake()
         reply(w, {"ok": True, "task": task_id})
 
     async def clean(self, c: Context, w: Writer) -> None:
+        _owner(c, "remove branches and worktrees")
         body = await _body(c)
         done = await self.engine.clean(bool(body.get("dry_run")), _text(body, "agent", False))
         reply(w, {"done": done, "dry_run": bool(body.get("dry_run"))})
@@ -452,6 +532,7 @@ class Api:
 
     async def task_message(self, c: Context, w: Writer) -> None:
         """You add a note to a task: it wakes the agent in the same session."""
+        _owner(c, "add a note in the user's name")
         task_id = _id(c)
         text = fence_pastes(_text(await _body(c), "text"))
         task = data.get_task(self.db, task_id)
@@ -470,6 +551,7 @@ class Api:
         task = data.get_task(self.db, _id(c))
         if task is None or not data.is_person(task.agent):
             raise BadRequest("only a task for a person is marked done by hand", 404)
+        self._may_steer(c, task.id, "close")
         body = await _body(c)
         caller, _ = _caller(c)
         ok = not body.get("failed")
@@ -490,10 +572,8 @@ class Api:
         options = [o.strip() for o in cast(list[str], raw_options) if o.strip()][:6]
         agent, task_id = _caller(c)
         if agent == "you":
-            raise BadRequest("only an agent run asks questions (X-Bench-Agent is missing)")
-        thread = (
-            task_thread(task_id) if task_id else c.req.headers.get("x-bench-thread", "") or CHAT
-        )
+            raise BadRequest("only an agent run asks questions (with its run token)")
+        thread = task_thread(task_id) if task_id else _who(c).thread or CHAT
         thread = thread if data.is_talk(thread) or task_id else CHAT
         approval_id = await self.db.write(data.add_approval, agent, thread, question, options)
         self.engine.wake()
@@ -513,6 +593,7 @@ class Api:
         reply(w, {"approvals": [asdict(a) for a in rows]})
 
     async def answer(self, c: Context, w: Writer) -> None:
+        _owner(c, "answer a question")
         text = _text(await _body(c), "answer", limit=4000)
         approval = await self.db.write(data.answer_approval, _id(c), text)
         if approval is None:
@@ -536,6 +617,8 @@ class Api:
         )
         if agent not in settings.agents:
             raise BadRequest(f"no agent {agent!r}")
+        if caller != "you" and agent != caller:
+            raise BadRequest("only the user may set a timer for another agent", 403)
         project = settings.project_of(agent)
         cron = _text(body, "cron", required=False)
         when = _text(body, "when", required=False)
@@ -551,6 +634,11 @@ class Api:
         reply(w, {"timer": timer_id, "next_due": iso(due)}, 201)
 
     async def timer_delete(self, c: Context, w: Writer) -> None:
+        caller = _who(c)
+        if not caller.owner:
+            timer = next((t for t in data.list_timers(self.db) if t.id == _id(c)), None)
+            if timer is not None and timer.agent != caller.agent:
+                raise BadRequest("only the user may delete another agent's timer", 403)
         if not await self.db.write(data.delete_timer, _id(c)):
             raise BadRequest("no such timer", 404)
         self.engine.wake()
@@ -562,15 +650,23 @@ class Api:
         """A script, Power Automate, or a webhook adds an event to an agent's inbox."""
         body = await _body(c)
         settings = self.ws.settings()
-        agent = _text(body, "agent", required=False) or settings.lead
+        caller = _who(c)
+        agent = _text(body, "agent", required=False) or (
+            settings.lead if caller.owner else caller.agent
+        )
         if agent not in settings.agents or settings.agents[agent].worker:
             raise BadRequest(f"no agent {agent!r}")
+        if not caller.owner and agent != caller.agent:
+            raise BadRequest("only the user may add an event for another agent", 403)
         kind = _text(body, "kind", required=False, limit=40) or "note"
         source = _text(body, "source", required=False, limit=40) or "webhook"
         dedupe = _text(body, "dedupe", required=False, limit=200) or None
-        text = _text(body, "body")
+        # What a script or a webhook sends is outside content: the run reads it in quarantine.
+        text = external_block(source, _text(body, "body"))
         thread = data.chat_thread(agent, settings.lead)  # the agent answers in its own chat
-        event_id = await self.db.write(data.add_event, agent, thread, kind, text, source, dedupe)
+        event_id = await self.db.write(
+            data.add_event, agent, thread, kind, text, source, dedupe, True
+        )
         self.engine.wake()
         reply(w, {"event": event_id, "duplicate": event_id is None}, 201 if event_id else 200)
 
@@ -620,7 +716,8 @@ class Api:
                 f"this task failed {settings.self_.max_attempts} upgrades: ask the user with `bench ask`",
                 409,
             )
-        needs_yes = caller != "you" and settings.self_.approve
+        # An agent's upgrade always waits for your yes; only you may upgrade without one.
+        needs_yes = caller != "you"
 
         def write(tx: Tx) -> tuple[int, int | None]:
             approval_id = None
@@ -655,9 +752,10 @@ class Api:
         )
 
     async def rollback(self, c: Context, w: Writer) -> None:
+        _owner(c, "roll Bench back")
         if not self.supervised:
             raise BadRequest("Bench runs without the supervisor: start it with `bench serve`", 409)
-        self.engine.request_rollback()
+        await self.engine.request_rollback()
         reply(w, {"ok": True, "note": "The supervisor starts the previous release."}, 202)
 
     async def upgrades(self, c: Context, w: Writer) -> None:
@@ -688,12 +786,14 @@ class Api:
         )
 
     async def connections_refresh(self, c: Context, w: Writer) -> None:
+        _owner(c, "check the connections")
         if self.connections is None:
             raise BadRequest("connections are off", 503)
         await self.connections.refresh()
         await self.connections_list(c, w)
 
     async def connection_test(self, c: Context, w: Writer) -> None:
+        _owner(c, "test a connection")
         if self.connections is None:
             raise BadRequest("connections are off", 503)
         key = _text(await _body(c), "key", limit=300)
@@ -701,3 +801,10 @@ class Api:
         if found is None:
             raise BadRequest("no such connection", 404)
         reply(w, {k: v for k, v in asdict(found).items() if k != "spec"})
+
+    # The browser ----------------------------------------------------------------------
+
+    async def open_key(self, c: Context, w: Writer) -> None:
+        """`bench open`: a one-time key for /open, good for two minutes."""
+        _owner(c, "open Bench in a browser")
+        reply(w, {"key": await mint_open_key(self.db)}, 201)

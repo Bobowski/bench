@@ -1,8 +1,9 @@
 """`bench`: the command line for you and for the agents.
 
-It talks to the running Bench server over its JSON API. An agent run finds the server and the
-token in BENCH_URL and BENCH_TOKEN; in your terminal, `bench` reads the token from
-$BENCH_HOME/.bench/token (BENCH_HOME defaults to ~/Bench) and the port from BENCH_PORT (7380).
+It talks to the running Bench server over its JSON API. An agent run finds the server and its
+own run token in BENCH_URL and BENCH_TOKEN; the server knows the agent from that token. In your
+terminal, `bench` reads your owner token from the OS keychain (or a 0600 file outside the
+workspace) for $BENCH_HOME (default ~/Bench), and the port from BENCH_PORT (7380).
 """
 
 import argparse
@@ -36,22 +37,26 @@ def base_url() -> str:
 def token() -> str:
     if ENV.bench_token:
         return ENV.bench_token
-    path = home() / ".bench" / "token"
-    if not path.exists():
-        raise CliError(f"no token at {path}: run `bench init` and `bench serve` first")
-    return path.read_text().strip()
+    from app.keys import Keys
+
+    value = Keys(home()).get("token")
+    if not value:
+        raise CliError(f"no token for {home()}: run `bench init` and `bench serve` first")
+    return value.strip()
 
 
-def call(method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+def call(
+    method: str, path: str, body: dict[str, Any] | None = None, base: str = ""
+) -> dict[str, Any]:
+    """One API call. An agent's run token tells the server who calls; the task and chat
+    headers count only for your owner token."""
     headers = {"Authorization": f"Bearer {token()}", "Content-Type": "application/json"}
-    if ENV.bench_agent:
-        headers["X-Bench-Agent"] = ENV.bench_agent
     if ENV.bench_task:
         headers["X-Bench-Task"] = ENV.bench_task
     if ENV.bench_thread:
         headers["X-Bench-Thread"] = ENV.bench_thread
     data = dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(f"{base_url()}{path}", data, headers, method=method)
+    req = urllib.request.Request(f"{base or base_url()}{path}", data, headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return cast(dict[str, Any], loads(r.read() or b"{}"))
@@ -99,7 +104,7 @@ def cmd_secret(a: argparse.Namespace) -> None:
     from app import vault
     from app.workspace import Workspace, WorkspaceError
 
-    if ENV.bench_agent:
+    if ENV.bench_agent or ENV.bench_token:
         raise CliError("an agent may not read or change secrets")
     ws = Workspace(home())
     try:
@@ -120,16 +125,24 @@ def cmd_secret(a: argparse.Namespace) -> None:
         raise CliError(str(e)) from e
 
 
+def cmd_token(a: argparse.Namespace) -> None:
+    """Print your owner token, for a script of yours that calls the API. Agents never get it."""
+    if ENV.bench_agent or ENV.bench_token:
+        raise CliError("an agent may not read the owner token")
+    print(token())
+
+
 def _open_url(port: str = "") -> str:
+    """A one-time URL for the browser: the server mints the key (good for two minutes)."""
     from app.guard import open_url
-    from app.workspace import Workspace
 
     base = f"http://127.0.0.1:{port}" if port else base_url()
-    return open_url(base, Workspace(home()))
+    key = str(call("POST", "/api/open-key", base=base).get("key", ""))
+    return open_url(base, key)
 
 
 def cmd_open(a: argparse.Namespace) -> None:
-    """Open Bench in the browser with the web key: the pages need it."""
+    """Open Bench in the browser with a one-time key: it starts a session for this browser."""
     import webbrowser
 
     url = _open_url()
@@ -149,8 +162,11 @@ def _open_when_up(port: str) -> None:
             with socket.socket() as s:
                 s.settimeout(0.5)
                 if s.connect_ex(("127.0.0.1", int(port))) == 0:
-                    webbrowser.open(_open_url(port))
-                    return
+                    try:
+                        webbrowser.open(_open_url(port))
+                        return
+                    except CliError:
+                        pass  # the server listens but does not answer yet
             time.sleep(0.5)
 
     threading.Thread(target=wait, daemon=True).start()
@@ -315,6 +331,23 @@ def cmd_serve(a: argparse.Namespace) -> None:
     env.setdefault("BENCH_HOME", str(home()))
     if not (Path(env["BENCH_HOME"]).expanduser() / "bench.toml").exists():
         raise CliError(f"no workspace at {env['BENCH_HOME']}: run `bench init` first")
+    from app import lock
+    from app.config import Config
+
+    state = Config(
+        bench_home=Path(env["BENCH_HOME"]), data_dir=Path(env.get("PROJECT_DATA_DIR", ""))
+    ).state_dir
+    if a.direct:  # the server takes the lock itself; check now for a clear message
+        try:
+            lock.release(lock.take(state, env["STARIO_PORT"]))
+        except lock.AlreadyRunning as e:
+            raise CliError(str(e)) from None
+    else:
+        try:
+            held = lock.take(state, env["STARIO_PORT"])  # held while the supervisor runs
+        except lock.AlreadyRunning as e:
+            raise CliError(str(e)) from None
+        _ = held
     print(
         f"Bench on http://127.0.0.1:{env['STARIO_PORT']}  (workspace {env['BENCH_HOME']})",
         flush=True,
@@ -969,6 +1002,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("kind", choices=["copilot", "grok", "claude", "cursor"])
     s.add_argument("--use", action="store_true", help="make every agent use it")
     s.set_defaults(fn=cmd_connect)
+
+    s = sub.add_parser("token", help="print your owner token (for your own scripts)")
+    s.set_defaults(fn=cmd_token)
 
     secret = sub.add_parser("secret", help="keys and tokens for the agents' tools").add_subparsers(
         dest="secret_cmd", required=True

@@ -15,11 +15,16 @@ Each step writes a note that the server turns into a message and, for an agent's
 event for that agent: a failure comes back with the log, so the agent can fix it and try again.
 The supervisor also restarts a server that crashes, and rolls back after three crashes in five
 minutes of a release that has a previous one.
+
+A request file alone does nothing: an agent could write one. The supervisor runs an upgrade or
+a rollback only when its row in the database says so (`approved`): an upgrade you asked for,
+or one an agent asked for that you answered yes; a rollback you asked for. Each row runs once.
 """
 
 import io
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -37,6 +42,7 @@ from app.supervisor_files import load_release, save_release, take_requests, writ
 from app.workspace import Workspace, WorkspaceError
 
 KEEP_RELEASES = 5
+ROLLBACK = "(rollback)"  # the ref of an upgrades row that stands for your rollback
 
 
 def short(release: str) -> str:
@@ -62,6 +68,7 @@ class Supervisor:
     log_offset: int = 0
     crashes: deque[float] = field(default_factory=lambda: deque(maxlen=10))
     stopping: bool = False
+    handled: set[int] = field(default_factory=set)  # upgrade rows already run
 
     # Paths -------------------------------------------------------------------------
 
@@ -231,6 +238,50 @@ class Supervisor:
 
     # Requests ---------------------------------------------------------------------------
 
+    @property
+    def db_path(self) -> Path:
+        if path := self.env.get("DATABASE_PATH", ""):
+            return Path(path)
+        data_dir = self.env.get("PROJECT_DATA_DIR", "")
+        return (Path(data_dir) if data_dir not in ("", ".") else self.ws.state) / "bench.sqlite3"
+
+    def approved(self, req: dict[str, Any]) -> str:
+        """'' when a row in the database stands behind this request; else why not."""
+        upgrade = req.get("upgrade")
+        if not isinstance(upgrade, int) or isinstance(upgrade, bool):
+            return "no upgrade row"
+        if upgrade in self.handled:
+            return f"upgrade {upgrade} already ran"
+        try:
+            con = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=5)
+            try:
+                row = con.execute(
+                    "SELECT u.ref, u.sha, u.status, u.requested_by, u.approval_id,"
+                    " a.status, a.answer FROM upgrades u"
+                    " LEFT JOIN approvals a ON a.id = u.approval_id WHERE u.id = ?",
+                    (upgrade,),
+                ).fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error as e:
+            return f"cannot read the database: {e}"
+        if row is None:
+            return f"no upgrade {upgrade}"
+        ref, sha, status, by, approval_id, asked, answer = row
+        if status != "requested":
+            return f"upgrade {upgrade} is {status}"
+        if req.get("kind") == "rollback":
+            ok = ref == ROLLBACK and by == "you" and approval_id is None
+            return "" if ok else f"upgrade {upgrade} is not your rollback"
+        if ref == ROLLBACK or sha != str(req.get("sha", "")):
+            return f"upgrade {upgrade} is for another commit"
+        if approval_id is None:
+            return "" if by == "you" else f"upgrade {upgrade} has no yes"
+        yes = asked == "answered" and str(answer or "").strip().lower().split(" ", 1)[0].rstrip(
+            ".,!"
+        ) in ("yes", "y", "ok", "approve", "approved", "go")
+        return "" if yes else f"upgrade {upgrade} has no yes"
+
     def note(self, upgrade: int | None, status: str, sha: str = "", detail: str = "") -> None:
         payload: dict[str, Any] = {"status": status, "sha": sha, "detail": detail}
         if upgrade is not None:
@@ -379,11 +430,16 @@ class Supervisor:
                 self.on_crash()
             for req in take_requests(self.root):
                 kind = req.get("kind")
+                if why := self.approved(req):
+                    self.say(f"request refused: {why}")
+                    continue
+                self.handled.add(int(req["upgrade"]))
                 try:
                     if kind == "upgrade":
                         self.handle_upgrade(req)
                     elif kind == "rollback":
                         self.handle_rollback()
+                        self.note(int(req["upgrade"]), "rolled back")
                 except (WorkspaceError, OSError, subprocess.SubprocessError) as e:
                     self.undrain()
                     upgrade = req.get("upgrade") if isinstance(req.get("upgrade"), int) else None

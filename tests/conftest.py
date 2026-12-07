@@ -1,13 +1,27 @@
+import secrets
+from contextlib import asynccontextmanager
+
+import apsw
 import pytest
 from litewriter import LiteWriter
 from stario import Relay
 from stario.testing import TestClient
 
 from app.data import schema
-from app.engine import Engine
-from app.guard import COOKIE, web_key
+from app.engine import Engine, token_digest
 from app.main import bootstrap
 from app.workspace import Workspace, init_workspace
+
+
+@pytest.fixture(autouse=True)
+def private_store(tmp_path, monkeypatch):
+    """The tests never touch the real keychain or ~/.local/state."""
+    monkeypatch.setenv("BENCH_KEYRING", "0")
+    monkeypatch.setenv("BENCH_STATE_ROOT", str(tmp_path / "state"))
+    for name in ("BENCH_TOKEN", "BENCH_AGENT", "BENCH_TASK", "BENCH_THREAD", "BENCH_URL"):
+        monkeypatch.delenv(name, raising=False)
+    return tmp_path / "state"
+
 
 FAKE_TOML = """
 [bench]
@@ -57,13 +71,49 @@ def home(tmp_path):
 BASE = "http://127.0.0.1:7380"
 
 
-def signed_in(home) -> dict[str, str]:
-    """The web key cookie that `bench open` sets."""
-    return {COOKIE: web_key((home / ".bench" / "token").read_text().strip())}
+def owner_token(home) -> str:
+    return Workspace(home).token()
 
 
-def make_client(home):
-    return TestClient(bootstrap, request_timeout=5, base_url=BASE, cookies=signed_in(home))
+def run_token(home, agent: str, task: int | None = None, thread: str = "") -> str:
+    """A token as an agent run gets it (the engine mints one per run)."""
+    token = secrets.token_urlsafe(16)
+    sql(
+        home,
+        "INSERT INTO run_tokens (hash, run_id, agent, task_id, thread) VALUES (?, ?, ?, ?, ?)",
+        token_digest(token),
+        None,
+        agent,
+        task,
+        thread,
+    )
+    return token
+
+
+def sql(home, query: str, *params) -> list[tuple]:
+    """One statement on the workspace database, with the same SQLite library as the app (two
+    libraries in one process break each other's file locks)."""
+    con = apsw.Connection(str(home / ".bench" / "bench.sqlite3"))
+    con.set_busy_timeout(5000)
+    try:
+        return list(con.execute(query, params))
+    finally:
+        con.close()
+
+
+async def sign_in(client, home) -> None:
+    """What `bench open` does: a one-time key from the API, then /open sets the cookie."""
+    r = await client.post("/api/open-key", headers={"Authorization": f"Bearer {owner_token(home)}"})
+    assert r.status_code == 201, r.text
+    r = await client.get(f"/open?key={r.json()['key']}")
+    assert r.status_code == 200, r.text
+
+
+@asynccontextmanager
+async def make_client(home):
+    async with TestClient(bootstrap, request_timeout=5, base_url=BASE) as c:
+        await sign_in(c, home)
+        yield c
 
 
 @pytest.fixture

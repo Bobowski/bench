@@ -2,7 +2,7 @@
 
 from stario import Route
 
-# sign-in: `bench open` opens this with the web key (app/guard.py)
+# sign-in: `bench open` opens this with a one-time key (app/guard.py)
 OPEN = Route("GET /open")
 
 # the project picked in the top bar (a cookie), and the projects page
@@ -129,3 +129,4 @@ API_UPGRADES = Route("GET /api/upgrades")
 API_CONNECTIONS = Route("GET /api/connections")
 API_CONNECTIONS_REFRESH = Route("POST /api/connections/refresh")
 API_CONNECTION_TEST = Route("POST /api/connections/test")
+API_OPEN_KEY = Route("POST /api/open-key")

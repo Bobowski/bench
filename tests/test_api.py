@@ -17,13 +17,15 @@ from app.urls import (
     SETUP,
     TASK,
 )
+from tests.conftest import owner_token, run_token
 from tests.test_pages import check
 
 
-def auth(home, agent: str = "", task: int | None = None) -> dict[str, str]:
-    headers = {"Authorization": f"Bearer {(home / '.bench' / 'token').read_text().strip()}"}
+def auth(home, agent: str = "", task: int | None = None, thread: str = "") -> dict[str, str]:
+    """Your owner token, or (with `agent`) the run token of that agent's run on `task`."""
     if agent:
-        headers["X-Bench-Agent"] = agent
+        return {"Authorization": f"Bearer {run_token(home, agent, task, thread)}"}
+    headers = {"Authorization": f"Bearer {owner_token(home)}"}
     if task is not None:
         headers["X-Bench-Task"] = str(task)
     return headers
@@ -189,8 +191,12 @@ async def test_secrets_reach_only_their_agents_and_never_show(client, home):
     )
     assert r.status_code == 200
     vault.put(Workspace(home), "DBX_TOKEN", "dbx-2")
-    path = home / ".bench" / "secrets.json"
-    assert path.stat().st_mode & 0o777 == 0o600
+    # Not in the workspace: in the private store (a 0600 file here; the keychain is off).
+    assert not (home / ".bench" / "secrets.json").exists()
+    path = Workspace(home).keys.folder / "secrets"
+    assert path.stat().st_mode & 0o777 == 0o600 and "dbx-2" in path.read_text()
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert home not in path.parents
     page = (await client.get(SETUP.href(query={"tab": "secrets"}))).text
     assert "GH_TOKEN" in page and "for github" in page and "ghp-1" not in page
     ws = Workspace(home)

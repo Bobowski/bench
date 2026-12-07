@@ -18,7 +18,9 @@
 
 import asyncio
 import contextlib
+import hashlib
 import os
+import secrets
 import shutil
 import sys
 from collections import deque
@@ -32,7 +34,7 @@ from typing import Any
 from litewriter import LiteWriter, Tx
 from stario import App, Relay
 
-from app import acp, connectors, data, repos, runner, vault
+from app import acp, connectors, data, procs, repos, runner, vault
 from app.config import agent_env
 from app.data import (
     CHAT,
@@ -46,11 +48,12 @@ from app.data import (
 )
 from app.graph import GraphClient, GraphError
 from app.notify import Notifier
-from app.prompts import NO_REPLY, RunContext, build
+from app.prompts import NO_REPLY, RunContext, build, is_external
 from app.proof import PR_URL, Proof, Proofs, diff_for
 from app.providers import (
     RunRequest,
     RunState,
+    Scope,
     ask_key,
     command,
     decide,
@@ -65,6 +68,7 @@ from app.supervisor_files import read_notes, write_request
 from app.workspace import Agent, Project, Provider, Settings, Workspace, WorkspaceError
 
 TAIL = 400  # live log lines kept per running run
+ROLLBACK = "(rollback)"  # the ref of an upgrades row that stands for your rollback
 PERMIT_OPTIONS = ("Allow", "Allow for this task", "Deny")
 
 
@@ -103,6 +107,10 @@ class Engine:
     proofs: Proofs = field(default_factory=Proofs)
     notifier: Notifier | None = None
     allowed: set[tuple[str, str]] = field(default_factory=set)  # "Allow for this task"
+    stopped: set[int] = field(default_factory=set)  # runs that you stopped or cancelled
+    db_path: Path | None = None  # the database file, when it is not in .bench/
+    line_limit: int = 16 * 1024 * 1024  # the longest line a CLI may print
+    grace: float = 5.0  # seconds between TERM and KILL when Bench stops a run
     _wake: asyncio.Future[None] | None = None
 
     # Wiring ---------------------------------------------------------------------
@@ -316,6 +324,22 @@ class Engine:
             self.ws.ensure_project(scope, settings.projects[scope].name)
         else:
             scope = ""
+        # Outside content in this run (or, for a task, earlier in its session): quarantine.
+        quarantine = any(is_external(e) for e in events) or (
+            task is not None and data.thread_saw_external(self.db, agent.name, thread)
+        )
+        writable = (cwd,) if cwd != self.ws.home else ()
+        if task is not None:
+            writable += (self.ws.task_file(task.id),)
+        rules = Scope.for_workspace(
+            self.ws.home,
+            cwd=cwd,
+            private=self.ws.keys.folder,
+            db_path=self.db_path,
+            quarantine=quarantine,
+            writable=writable,
+        )
+        nonce = secrets.token_hex(8)
         session = data.get_session(self.db, agent.name, thread)
         last_run = False  # the chat session ends after this run: write the checkpoint first
         if task is None and session is not None:
@@ -348,9 +372,13 @@ class Engine:
                     base=wt.base if wt else "",
                     release=self.release,
                     last_run=last_run and not fresh,
+                    nonce=nonce,
+                    quarantine=quarantine,
                 )
                 prompt = build(self.ws, settings, ctx, datetime.now())
-                req = RunRequest(prompt, cwd, self.ws.home, agent, p, resume, extra, thread=thread)
+                req = RunRequest(
+                    prompt, cwd, self.ws.home, agent, p, resume, extra, thread=thread, scope=rules
+                )
                 outcome = replace(
                     await self._spawn(app, req, settings, run_id, task, attempt), provider=p.name
                 )
@@ -410,6 +438,8 @@ class Engine:
         wt = await repos.ensure_worktree(
             repo, self.ws.worktrees_dir / project.slug, task.id, task.title, base
         )
+        hooks = self.ws.state / "hooks" / f"{project.slug}-{task.id}"
+        await repos.guard_push(repo, wt.path, hooks, agent.push)  # no push without push = true
         if task.workdir != str(wt.path):
             await self.db.write(data.set_workdir, task.id, str(wt.path), wt.branch, wt.base)
         return wt.path, extra, wt
@@ -458,14 +488,21 @@ class Engine:
         )
 
     def _env(
-        self, req: RunRequest, run_id: int, task: Task | None, passed: tuple[str, ...]
+        self,
+        req: RunRequest,
+        run_id: int,
+        task: Task | None,
+        passed: tuple[str, ...],
+        token: str = "",
     ) -> dict[str, str]:
+        """The run's environment. BENCH_TOKEN is the run's own token (it ends with the run),
+        never your owner token: the API knows the agent, its task and its chat from it."""
         env = agent_env(passed) | vault.env_for(self.ws, req.agent.name)
         bin_dir = str(Path(sys.executable).parent)
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env.update(
             BENCH_URL=self.url,
-            BENCH_TOKEN=self.ws.token(),
+            BENCH_TOKEN=token,
             BENCH_HOME=str(self.ws.home),
             BENCH_AGENT=req.agent.name,
             BENCH_RUN=str(run_id),
@@ -493,16 +530,31 @@ class Engine:
         Path(f"{base}{suffix}.prompt.md").write_text(req.prompt)
         tail = self.tails.setdefault(run_id, deque(maxlen=TAIL))
         stderr: deque[str] = deque(maxlen=40)
-        proc = await asyncio.create_subprocess_exec(
-            exe,
-            *argv[1:],
-            cwd=req.cwd,
-            env=self._env(req, run_id, task, settings.pass_env),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=16 * 1024 * 1024,
+        token = secrets.token_urlsafe(32)
+        digest = token_digest(token)
+        await self.db.write(
+            data.add_run_token,
+            digest,
+            run_id,
+            req.agent.name,
+            task.id if task else None,
+            req.thread,
         )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                exe,
+                *argv[1:],
+                cwd=req.cwd,
+                env=self._env(req, run_id, task, settings.pass_env, token),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=self.line_limit,
+                start_new_session=True,  # its own process group: a stop reaches its children
+            )
+        except BaseException:
+            await self.db.write(data.drop_run_token, digest)
+            raise
         self.procs[run_id] = proc
         self._show(run_id, tail, f"$ {' '.join(argv)}  (in {req.cwd}, {req.provider.name})")
         raw = open(f"{base}{suffix}.jsonl", "a")  # noqa: SIM115 - closed in finally
@@ -531,13 +583,20 @@ class Engine:
                 {reader, shutdown}, timeout=settings.run_timeout, return_when="FIRST_COMPLETED"
             )
             if reader not in done:
-                proc.kill()
+                await procs.stop(proc, self.grace)
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(reader, 10)
                 why = "bench is stopping" if shutdown in done else "the run timed out"
                 return Outcome(False, state.answer(), state.session_id, proc.returncode, why)
+            if (failed := reader.exception()) is not None:
+                # A reader broke (a line over the limit, a stream error): the CLI must not
+                # live on without a reader. Stop it and its children; the run fails.
+                await procs.stop(proc, self.grace)
+                why = f"Bench could not read the agent's output: {failed or type(failed).__name__}"
+                return Outcome(False, state.answer(), state.session_id, proc.returncode, why[:2000])
         finally:
             self.procs.pop(run_id, None)
+            await self.db.write(data.drop_run_token, digest)  # the run's token ends with it
             raw.close()
             await self.db.write(data.expire_permissions, req.thread)
             with open(f"{base}.log", "a") as log:
@@ -546,12 +605,13 @@ class Engine:
         code = proc.returncode
         answer = state.answer()
         spent = {"cost": state.cost, "tokens": state.tokens, "turns": state.turns}
+        stopped = run_id in self.stopped
         # An ACP CLI may be stopped after it answered: its answer, not its exit code, counts.
-        exited = code == 0 or (is_acp(req.provider) and code != -9)
+        exited = code == 0 or (is_acp(req.provider) and not stopped)
         if exited and answer and not state.errors:
             return Outcome(True, answer, state.session_id, code, "", **spent)
         error = "; ".join(state.errors) or "\n".join(list(stderr)[-8:]) or f"exit code {code}"
-        if code == -9:
+        if stopped:
             error = "the run was stopped"
         elif fix := connectors.explain(error, req.provider.command):
             error = f"{fix}\n\n{error}"
@@ -568,10 +628,11 @@ class Engine:
     ) -> bool:
         """An agent asks to use a tool. Its rules answer; what they do not cover becomes a card
         in Needs you, and the run waits for your answer (or `ask_timeout`, then no)."""
-        verdict = decide(req.agent, tool)
-        key = (req.thread, ask_key(tool))
+        verdict = decide(req.agent, tool, req.scope)
+        remember = ask_key(tool)  # '' : "Allow for this task" counts for this call only
+        key = (req.thread, remember)
         tail = self.tails.setdefault(run_id, deque(maxlen=TAIL))
-        if verdict == "ask" and key in self.allowed:
+        if verdict == "ask" and remember and key in self.allowed:
             verdict = "allow"
         if verdict != "ask":
             if verdict == "deny":
@@ -595,7 +656,7 @@ class Engine:
             approval = data.get_approval(self.db, approval_id)
             if approval is not None and approval.status != "pending":
                 answer = approval.answer.strip().lower()
-                if answer.startswith(PERMIT_OPTIONS[1].lower()):
+                if answer.startswith(PERMIT_OPTIONS[1].lower()) and remember:
                     self.allowed.add(key)
                 ok = approval.status == "answered" and (
                     answer.startswith("allow") or data.is_yes(answer)  # `bench answer 7 yes`
@@ -660,10 +721,12 @@ class Engine:
         self.relay.publish(f"run.{run_id}", line)
 
     def stop_run(self, run_id: int) -> bool:
+        """Stop a run: TERM to the CLI's process group now, KILL after the grace period."""
         proc = self.procs.get(run_id)
         if proc is None or proc.returncode is not None:
             return False
-        proc.kill()
+        self.stopped.add(run_id)
+        procs.stop_soon(proc, self.grace)
         return True
 
     async def cancel(self, task_id: int) -> list[int]:
@@ -961,10 +1024,13 @@ class Engine:
             while dest.exists():
                 dest = dest_dir / f"{path.stem}-{n}{path.suffix}"
                 n += 1
-            path.rename(dest)
             kind = kind_of(path.name)
             rel = dest.relative_to(self.ws.home).as_posix()
-            head = await asyncio.to_thread(snippet, dest)
+            stat = path.stat()
+            # The card first, then the move: a crash between them leaves the file in drop/,
+            # and the next scan moves it without a second card (the key is seen).
+            key = f"{rel}:{stat.st_size}:{int(stat.st_mtime)}"
+            head = await asyncio.to_thread(snippet, path)
             brief = (
                 f"A file was dropped into Bench: {dest}\n"
                 "Read it. It may be a meeting transcript (.vtt, .docx, .txt), a mail export (.eml, "
@@ -992,13 +1058,19 @@ class Engine:
                 brief=brief,
                 p=project,
                 to=to,
+                key=key,
             ):
-                item_id = data.add_item(tx, "drop", kind, title_of(name), text, path=rel, project=p)
+                item_id = data.add_item(
+                    tx, "drop", kind, title_of(name), text, path=rel, key=key, project=p
+                )
                 if to and item_id is not None:
-                    task_id = data.add_task(tx, to, f"Process {name}", brief, project=p, origin=ME)
+                    task_id = data.add_task(
+                        tx, to, f"Process {name}", brief, project=p, origin=ME, external=True
+                    )
                     data.link_item(tx, item_id, task_id)
 
             await self.db.write(keep)
+            path.rename(dest)
             taken += 1
         return taken
 
@@ -1123,8 +1195,15 @@ class Engine:
         if upgrade is not None:
             self.request_upgrade(upgrade.id, upgrade.ref, upgrade.sha)
 
-    def request_rollback(self) -> None:
-        write_request(self.ws.supervisor_dir, {"kind": "rollback"})
+    async def request_rollback(self) -> None:
+        """Your rollback: a row first, then the request. The supervisor takes a request only
+        when a row in the database stands behind it."""
+
+        def write(tx: Tx) -> int:
+            return data.add_upgrade(tx, None, "you", ROLLBACK, "requested", None)
+
+        upgrade_id = await self.db.write(write)
+        write_request(self.ws.supervisor_dir, {"kind": "rollback", "upgrade": upgrade_id})
 
     async def notes(self) -> float:
         notes = await asyncio.to_thread(read_notes, self.ws.supervisor_dir)
@@ -1190,6 +1269,11 @@ def _batch_table(tasks: list[Task]) -> str:
         first = first.replace("|", "/")[:140]
         rows.append(f"| {t.project if by_project else f'#{t.id}'} | {t.status} | {first} |")
     return "\n".join(rows)
+
+
+def token_digest(token: str) -> str:
+    """What the database keeps of a run token: its SHA-256, never the token."""
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 def _today() -> str:

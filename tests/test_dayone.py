@@ -132,7 +132,12 @@ def test_setup_gives_every_agent_the_cli_it_found(tmp_path):
     grok.write_text("#!/bin/sh\necho grok 1.0\n")
     grok.chmod(0o755)
     home = tmp_path / "Bench"
-    env = {"PATH": str(bin_dir), "HOME": str(tmp_path), "BENCH_HOME": str(home)}
+    env = {
+        "PATH": str(bin_dir),
+        "HOME": str(tmp_path),
+        "BENCH_HOME": str(home),
+        "BENCH_KEYRING": "0",
+    }
     out = subprocess.run(
         [sys.executable, "-m", "app.cli", "setup"],
         input="1\nn\n\n",

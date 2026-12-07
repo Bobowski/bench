@@ -7,6 +7,7 @@ with commits stays, and the result names it.
 """
 
 import asyncio
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,6 +84,43 @@ async def ensure_worktree(
     base = await resolve(repo, base_ref or "HEAD")
     await git(repo, "worktree", "add", "-b", branch, str(path), base)
     return Worktree(path, branch, base)
+
+
+NO_PUSH_HOOK = """#!/bin/sh
+# Written by Bench: the agent of this worktree may not push (push = false in bench.toml).
+echo "bench: this agent may not push from this worktree (push = false)." >&2
+exit 1
+"""
+
+
+async def guard_push(repo: Path, wt: Path, hooks: Path, allow: bool) -> None:
+    """Give the worktree its own hooks folder (outside the worktree, where the agent may not
+    write) with a pre-push hook that refuses unless the agent may push. The repo's other
+    hooks stay: the folder links to them. Only this worktree sees the folder
+    (`extensions.worktreeConfig`, `git config --worktree`)."""
+    original = Path(await git(repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
+    hooks.mkdir(parents=True, exist_ok=True)
+    for old in hooks.iterdir():
+        old.unlink(missing_ok=True)
+    if original.is_dir():
+        for hook in original.iterdir():
+            if hook.suffix == ".sample" or hook.name == "pre-push" or not hook.is_file():
+                continue
+            if os.access(hook, os.X_OK):
+                (hooks / hook.name).symlink_to(hook)
+    first = original / "pre-push"
+    if not allow:
+        body = NO_PUSH_HOOK
+    elif first.is_file() and os.access(first, os.X_OK):
+        body = f'#!/bin/sh\nexec "{first}" "$@"\n'
+    else:
+        body = "#!/bin/sh\nexit 0\n"
+    hook = hooks / "pre-push"
+    hook.write_text(body)
+    hook.chmod(0o755)
+    if await git(repo, "config", "--get", "extensions.worktreeConfig", check=False) != "true":
+        await git(repo, "config", "extensions.worktreeConfig", "true")
+    await git(wt, "config", "--worktree", "core.hooksPath", str(hooks))
 
 
 async def finish_worktree(repo: Path, wt: Worktree) -> str:

@@ -83,11 +83,11 @@ def test_what_an_agent_may_do():
     assert decide(read_only, run("git log 2>&1 >/dev/null")) == "allow"
     assert decide(dev, {"kind": "read", "title": "Read a.py"}) == "allow"
     assert decide(Agent("w", "c", "", write=False), {"kind": "edit", "title": "a.py"}) == "ask"
-    assert (
-        decide(Agent("w", "c", "", mcp=("dbx",)), {"kind": "other", "title": "dbx: run_sql"})
-        == "allow"
-    )
-    assert ask_key(run("npm test -- --watch")) == "run npm"
+    # An MCP server must be told exactly: a word in the title is not enough.
+    dbx = Agent("w", "c", "", mcp=("dbx",))
+    assert decide(dbx, {"kind": "other", "title": "dbx: run_sql"}) == "ask"
+    assert decide(dbx, {"kind": "other", "title": "mcp__dbx__run_sql"}) == "allow"
+    assert ask_key(run("npm test -- --watch")) == "run npm test"
 
 
 def test_the_claude_parser_finds_the_session_and_the_answer():

@@ -9,14 +9,21 @@ Lines in the prompt steer it:
 
 With `--at-limit` every prompt hits the plan's limit (a provider that is out of credits).
 - `FAKE_RUN: git push` asks to run a command and says in the answer if it was allowed.
+- `FAKE_FLOOD: 5000` prints one line of that many bytes (to test the line limit), then waits.
+- `FAKE_CHILD: /tmp/pid` starts `sleep 120`, writes its pid to the file, and waits.
+- `FAKE_ENV: /tmp/env.json` writes BENCH_TOKEN and the GIT_* names it got to the file.
 """
 
+import subprocess
 import sys
 import time
 import uuid
+from pathlib import Path
 from typing import Any, cast
 
 from stario.json import dumps, loads
+
+from app.config import child_env
 
 
 def send(msg: dict[str, Any]) -> None:
@@ -63,6 +70,20 @@ def prompt(session: str, text: str, ids: list[int]) -> dict[str, Any]:
     for line in text.splitlines():
         if line.startswith("FAKE_SLEEP:"):
             time.sleep(float(line.split(":", 1)[1]))
+        elif line.startswith("FAKE_FLOOD:"):
+            print("x" * int(line.split(":", 1)[1]), flush=True)
+            time.sleep(120)
+        elif line.startswith("FAKE_CHILD:"):
+            child = subprocess.Popen(["sleep", "120"])
+            Path(line.split(":", 1)[1].strip()).write_text(str(child.pid))
+            time.sleep(120)
+        elif line.startswith("FAKE_ENV:"):
+            env = child_env()
+            seen = {
+                "token": env.get("BENCH_TOKEN", ""),
+                "git": sorted(k for k in env if k.startswith(("GIT_", "LD_", "DYLD_"))),
+            }
+            Path(line.split(":", 1)[1].strip()).write_text(dumps(seen))
         elif line.startswith("FAKE_REPLY:"):
             reply = line.split(":", 1)[1].strip()
         elif line.strip() == "FAKE_FAIL":

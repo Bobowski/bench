@@ -1,7 +1,8 @@
 """Secrets for the agents: API keys and tokens that MCP servers and CLIs read from the
 environment (GH_TOKEN, DATABRICKS_TOKEN, a server's API key).
 
-They live in `.bench/secrets.json` (only you may read it; never in git, never in a prompt).
+They live in the private store (`app/keys.py`): the OS keychain, or a 0600 file outside the
+workspace. Never in the workspace, never in git, never in a prompt.
 Each run gets the secrets meant for its agent as environment variables. You set them in
 Settings → Secrets or with `bench secret set NAME`; nothing shows a value again.
 """
@@ -29,18 +30,14 @@ class Secret:
         return not self.agents or agent in self.agents
 
 
-def _path(ws: Workspace):
-    return ws.state / "secrets.json"
-
-
 def load(ws: Workspace) -> list[Secret]:
-    path = _path(ws)
-    if not path.exists():
+    raw = ws.keys.get("secrets")
+    if not raw:
         return []
     try:
-        rows = loads(path.read_text())
+        rows = loads(raw)
     except ValueError as e:
-        raise WorkspaceError(f"{path} is not valid JSON: {e}") from e
+        raise WorkspaceError(f"the secrets in {ws.keys.where()} are not valid JSON: {e}") from e
     found: list[Secret] = []
     for row in cast(list[object], rows) if isinstance(rows, list) else []:
         r = cast(dict[str, Any], row) if isinstance(row, dict) else {}
@@ -51,11 +48,7 @@ def load(ws: Workspace) -> list[Secret]:
 
 
 def _save(ws: Workspace, items: list[Secret]) -> None:
-    path = _path(ws)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.touch(mode=0o600, exist_ok=True)
-    path.chmod(0o600)
-    path.write_text(dumps([asdict(s) for s in sorted(items, key=lambda s: s.name)]))
+    ws.keys.put("secrets", dumps([asdict(s) for s in sorted(items, key=lambda s: s.name)]))
 
 
 def put(ws: Workspace, name: str, value: str, agents: tuple[str, ...] = ()) -> None:

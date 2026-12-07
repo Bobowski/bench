@@ -44,7 +44,7 @@ async def test_a_project_agent_hands_out_work_for_its_project(client, home):
     r = await client.post(
         "/api/tasks",
         json={"agent": "github", "brief": "Review PR 7"},
-        headers={**auth(home, agent="acme"), "X-Bench-Thread": "dm:acme"},
+        headers=auth(home, agent="acme", thread="dm:acme"),
     )
     assert r.status_code == 201
     task = (await client.get(f"/api/tasks/{r.json()['task']}", headers=auth(home))).json()["task"]

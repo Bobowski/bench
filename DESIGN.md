@@ -88,7 +88,7 @@ bench serve ─► supervisor (stable code, sync loop)
      └──────────┴────────┴────────┴───────┴──► failed: the old release keeps running or starts again
 ```
 
-Files, not HTTP: the supervisor reaches the server's state even while the server is down, and a note written during a restart waits for the next server. An upgrade from an agent waits for your yes; its outcome comes back to the agent as `upgrade.live` or `upgrade.failed` with the log. `max_attempts` failures make the agent ask you. Three crashes in five minutes roll back to the previous release.
+Files, not HTTP: the supervisor reaches the server's state even while the server is down, and a note written during a restart waits for the next server. A request file alone does nothing: the supervisor reads the `upgrades` row (read-only SQLite) and runs only your upgrade, an agent's upgrade that you answered yes, or your rollback, each row once. An upgrade from an agent always waits for your yes; its outcome comes back to the agent as `upgrade.live` or `upgrade.failed` with the log. `max_attempts` failures make the agent ask you. Three crashes in five minutes roll back to the previous release.
 
 ### Providers
 
@@ -101,7 +101,7 @@ Two drivers. Copilot, Cursor and Grok speak the Agent Client Protocol (`app/acp.
 | Grok Build | `grok agent stdio` (model over `session/set_model`) | the same | `session/load` |
 | Claude Code | `claude -p --output-format stream-json --verbose` | `--allowedTools`, `--disallowedTools` | `--resume <id>` |
 
-What the rules do not cover is a live card (`approvals.kind = 'permission'`): the run waits for Allow, Allow for this task, or Deny, up to `ask_timeout`. An agent's `fallback` provider takes over when the first one fails for an outage, a limit or a missing login (`connectors.is_outage`); the session is kept per provider.
+What the rules do not cover is a live card (`approvals.kind = 'permission'`): the run waits for Allow, Allow for this task, or Deny, up to `ask_timeout`. "Allow for this task" remembers a program with its subcommand, or an MCP server with its tool; a call with neither counts once. An agent's `fallback` provider takes over when the first one fails for an outage, a limit or a missing login (`connectors.is_outage`); the session is kept per provider.
 
 ### Sources
 
@@ -178,9 +178,22 @@ Every outside source writes files into `drop/` (or `drop/<project>/`). The drop 
 
 A usability audit (four people, one workday each: a forward-deployed engineer, an architect, an engineer, a first day on a managed laptop) found one security hole and six gaps. The fixes:
 
-- **Safe.** The web pages check the Host header and need a key cookie that `bench open` sets (`app/guard.py`). Agents: no `git push` without `push = true`, never `git -c`, no secret env vars, the prompt on stdin for Claude Code. A typed answer needs a second press; any answer can be undone for 10 s (`events.not_before`). Cancel stops the whole task tree. Providers get a real test prompt; a broken one does not run.
+- **Safe.** The web pages check the Host header and need a session cookie that `bench open` starts (`app/guard.py`; see the 2026-12-07 review below). Agents: no `git push` without `push = true`, never `git -c`, no secret env vars, the prompt on stdin for Claude Code. A typed answer needs a second press; any answer can be undone for 10 s (`events.not_before`). Cancel stops the whole task tree. Providers get a real test prompt; a broken one does not run.
 - **Only agents** (changed 2026-12-06; the first version had a top-bar picker and scoped threads, then project agents in their own group). An agent with its own folder (`[agents.<name>.project]`) works like a Claude project: it keeps up with one piece of work and delegates it task by task to new workers (`worker`, a built-in fresh coding agent per task), other agents, or people (`@Name` tasks that you close by hand). Its folder holds brief, decisions, risks, notes, inbox and out; its run sees only its own work and none of the other owners.
 - **Files in, answers out.** Paste, drop or attach in every box; Mermaid, coloured code, workspace links and images in answers; Copy, Save, Open and .docx on an answer.
 - **Proof.** Commits, diff, uncommitted files, test runs, PR and cost next to each question and on each task; the run page shows tool outputs and edits; Bench flags claims it cannot see.
 - **Flow.** Failures in "Needs you" with Retry and Hand over; desktop notifications; `bench watch`; search; log filters; My actions with reminders.
 - **Day one.** `bench setup`, `bench doctor`, a Start checklist, a smaller template with add-ons, forms that edit `bench.toml` safely.
+
+## The 2026-12-07 security review: what changed
+
+A review found that agents could act as you and reach Bench's own files. The fixes:
+
+- **Run tokens.** Each run gets its own random token (`run_tokens`, SHA-256 only; deleted when the run ends and at each start). The API reads the caller from the token (`api.identify`), never from `X-Bench-Agent`. Owner-only calls answer 403 to an agent.
+- **A private store.** The owner token and the secrets live in the OS keychain through `keyring`, else in 0600 files in `~/.local/state/bench/<hash of the workspace>/` (`app/keys.py`). `Keys.migrate` moves an old `.bench/token` and `.bench/secrets.json` once.
+- **Bench's files are out of reach.** `providers.Scope` lists the protected paths (`.bench/` but its worktrees, `bench.toml`, the private store, the database). `decide()` denies reads, edits and commands that name them; Claude Code gets deny rules. The supervisor runs only requests that a row in the database stands behind.
+- **Rules that cannot be bypassed.** `decide()` asks for a line with an expansion, a substitution, `eval`, `bash -c`, a here-string, or a `GIT_*`/`LD_*`/`DYLD_*` assignment; it denies `git -c` in every form, `--config-env`, `--exec-path`, `git config KEY VALUE`, and owner-only `bench` commands. Each worktree gets a pre-push hook (`repos.guard_push`, `extensions.worktreeConfig`). Fetch needs the host on `fetch`; MCP needs the server named exactly (`_meta` or `mcp__server__tool`).
+- **Quarantine.** Outside content is stored with neutralised tags (`prompts.external_block`) and gets a random id for each run. A run with outside content (`events.external`) gets narrowed rules and a prompt section that says so.
+- **Processes.** CLIs start in their own session; Stop, Cancel, a timeout and shutdown signal the group (`app/procs.py`). A broken reader stops the CLI and fails the run.
+- **Web sessions.** A random session id per browser (`web_sessions`), cookie `bench_<port>_session`, SameSite=Strict, 30 days sliding; `/open` keys are one-time and last two minutes (`open_keys`).
+- **Small things.** A dropped file gets its card before the move. Token files are created 0600. A second `bench serve` on a workspace stops at once (`app/lock.py`).

@@ -14,7 +14,7 @@
   tasks/<id>.md         the progress file of one task
   skills/<name>/SKILL.md       a procedure an agent loads when needed
   drop/                 put a transcript or a mail export here; it becomes an event
-  .bench/               the database, run logs, and the API token (not for git)
+  .bench/               the database and run logs (not for git; agents may not read it)
 ```
 """
 
@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from app.config import PASS_ENV
+from app.keys import Keys
 
 TEMPLATE = Path(__file__).resolve().parent / "workspace_template"
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
@@ -95,6 +96,7 @@ class Agent:
     worker: bool = False  # a fresh coding agent for one task, not one you talk to
     fallback: str = ""  # the provider that takes over when this one is at its limit or down
     skills: tuple[str, ...] = ()  # the skills it sees; empty: all of them
+    fetch: tuple[str, ...] = ()  # web hosts it may fetch without asking (exact host names)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +148,7 @@ class SelfSettings:
 
     source: Path | None = None
     checks: tuple[str, ...] = ("uv run ruff check .", "uv run pyrefly check", "uv run pytest -q -x")
-    approve: bool = True  # an upgrade that an agent asks for waits for your yes
+    approve: bool = True  # read but not used: an agent's upgrade always waits for your yes
     drain_timeout: float = 600.0
     start_timeout: float = 60.0
     probation: float = 20.0
@@ -247,6 +249,7 @@ def _parse_settings(raw: dict[str, Any]) -> Settings:
             project=_project(name, a["project"]) if "project" in a else None,
             fallback=_fallback(a.get("fallback", ""), f"agents.{name}", providers),
             skills=_strs(a.get("skills", []), f"agents.{name}.skills"),
+            fetch=tuple(h.lower() for h in _strs(a.get("fetch", []), f"agents.{name}.fetch")),
         )
     if lead not in agents:
         raise WorkspaceError(f"bench.lead = {lead!r}, but there is no [agents.{lead}]")
@@ -352,6 +355,8 @@ def _worker(raw: dict[str, Any], default_provider: str, providers: dict[str, Pro
         parallel=max(1, int(raw.get("parallel", 4))),
         worker=True,
         fallback=_fallback(raw.get("fallback", ""), "worker", providers),
+        push=bool(raw.get("push", False)),
+        fetch=tuple(h.lower() for h in _strs(raw.get("fetch", []), "worker.fetch")),
     )
 
 
@@ -416,6 +421,8 @@ class Workspace:
         self.home = home.expanduser().resolve()
         self._settings: Settings | None = None
         self._mtime = 0.0
+        self._keys: Keys | None = None
+        self._token = ""
 
     # Paths ------------------------------------------------------------------
 
@@ -468,14 +475,25 @@ class Workspace:
             self._mtime = mtime
         return self._settings
 
+    @property
+    def keys(self) -> Keys:
+        """The private store outside the workspace: the owner token and the secrets."""
+        if self._keys is None:
+            self._keys = Keys(self.home)
+        return self._keys
+
     def token(self) -> str:
-        """The API token: the CLI and the agents send it; a web page on another site cannot."""
-        path = self.state / "token"
-        if not path.exists():
-            self.state.mkdir(parents=True, exist_ok=True)
-            path.write_text(secrets.token_urlsafe(32))
-            path.chmod(0o600)
-        return path.read_text().strip()
+        """The owner's API token: your `bench` CLI and the supervisor send it. It lives in the
+        OS keychain (or a 0600 file outside the workspace), never in a file an agent can read.
+        An agent run gets its own token, which ends with the run (`app/api.py`)."""
+        if self._token:
+            return self._token
+        value = (self.keys.get("token") or "").strip()
+        if not value:
+            value = secrets.token_urlsafe(32)
+            self.keys.put("token", value)
+        self._token = value
+        return value
 
     # Files -------------------------------------------------------------------
 

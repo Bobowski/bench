@@ -49,6 +49,8 @@ Save a fact to memory when you learn it. Do not wait for the end of the run: a r
 - Ask with `bench ask` before an action that others see or that you cannot undo: a push to a shared branch, a merge, a deployment, a message to a person, a delete, a change to a production table or job.
 - Data stays where it is. Do not copy it to a public place, a personal account, or a service the project does not use.
 - If a command is not allowed, do not look for a way around the block. Report it in your result.
+- Bench's own files are not yours: `.bench/` (except your worktree in `.bench/worktrees/`) and `bench.toml`. Do not read or change them.
+- Write commands plainly: a line with `$VAR`, `$(...)`, backticks, `eval` or `bash -c` asks the user first.
 - Keep results short: the outcome first, then one fact for each line, then the paths and links.
 - Diagrams: write a ```mermaid block. Tables: Markdown tables. Charts: save a PNG or SVG in the project's `out/` and link it.
 - Before you ask to push, merge or open a pull request, commit your work: Bench shows the user your commits, the diff and the test runs next to your question, and flags any claim it cannot see (a commit, a passing test, a pull request).

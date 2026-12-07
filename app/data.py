@@ -138,6 +138,24 @@ def schema(tx: Tx) -> None:
         " detail TEXT NOT NULL DEFAULT '', created TEXT NOT NULL DEFAULT (datetime('now')),"
         " updated TEXT NOT NULL DEFAULT (datetime('now')))"
     )
+    # An event whose body came from outside: the run that reads it is in quarantine.
+    _add_column(tx, "events", "external", "INTEGER NOT NULL DEFAULT 0")
+    # The token of one agent run: it ends with the run. Only its SHA-256 is kept.
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS run_tokens (hash TEXT PRIMARY KEY, run_id INTEGER,"
+        " agent TEXT NOT NULL, task_id INTEGER, thread TEXT NOT NULL DEFAULT '',"
+        " created TEXT NOT NULL DEFAULT (datetime('now')))"
+    )
+    tx.execute("DELETE FROM run_tokens")  # a new server: no run of the old one is good any more
+    # A browser that `bench open` let in; the cookie holds the id, the table its SHA-256.
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS web_sessions (hash TEXT PRIMARY KEY,"
+        " expires TEXT NOT NULL, created TEXT NOT NULL DEFAULT (datetime('now')))"
+    )
+    # A one-time key for /open?key=..., minted by `bench open`, good for two minutes.
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS open_keys (hash TEXT PRIMARY KEY, expires TEXT NOT NULL)"
+    )
 
 
 _PROJECT_OF_THREAD = (
@@ -244,6 +262,7 @@ class Event:
     status: str
     attempts: int
     created: str
+    external: int = 0  # 1: its body came from outside (a webhook, a file, mail, GitHub)
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,7 +415,7 @@ TIMER_CHANGES = "SELECT count(*), max(id), max(last_fired), sum(active) FROM tim
 
 # Events (the inbox) ---------------------------------------------------------
 
-_EVENT_COLS = "id, agent, thread, kind, source, body, status, attempts, created"
+_EVENT_COLS = "id, agent, thread, kind, source, body, status, attempts, created, external"
 _READY = " AND (not_before IS NULL OR not_before <= datetime('now'))"
 
 
@@ -408,12 +427,14 @@ def add_event(
     body: str,
     source: str = "bench",
     dedupe: str | None = None,
+    external: bool = False,
 ) -> int | None:
-    """Add one event. A dedupe key that is already in the inbox adds nothing (returns None)."""
+    """Add one event. A dedupe key that is already in the inbox adds nothing (returns None).
+    `external`: the body came from outside, so the run that reads it is in quarantine."""
     if dedupe:
         return tx.one(
-            "INSERT INTO events (agent, thread, kind, body, source, dedupe)"
-            " VALUES (:a, :t, :k, :b, :s, :d) ON CONFLICT (dedupe) DO NOTHING RETURNING id",
+            "INSERT INTO events (agent, thread, kind, body, source, dedupe, external)"
+            " VALUES (:a, :t, :k, :b, :s, :d, :x) ON CONFLICT (dedupe) DO NOTHING RETURNING id",
             int,
             a=agent,
             t=thread,
@@ -421,15 +442,29 @@ def add_event(
             b=body,
             s=source,
             d=dedupe,
+            x=int(external),
         )
     return tx.value(
-        "INSERT INTO events (agent, thread, kind, body, source)"
-        " VALUES (:a, :t, :k, :b, :s) RETURNING id",
+        "INSERT INTO events (agent, thread, kind, body, source, external)"
+        " VALUES (:a, :t, :k, :b, :s, :x) RETURNING id",
         a=agent,
         t=thread,
         k=kind,
         b=body,
         s=source,
+        x=int(external),
+    )
+
+
+def thread_saw_external(db: LiteWriter | Tx, agent: str, thread: str) -> bool:
+    """True when an event from outside reached this agent's thread before: its provider
+    session holds that content, so the quarantine goes on."""
+    return bool(
+        db.value(
+            "SELECT count(*) FROM events WHERE agent = :a AND thread = :t AND external = 1",
+            a=agent,
+            t=thread,
+        )
     )
 
 
@@ -683,6 +718,7 @@ def add_task(
     batch: str = "",
     origin: str = "",
     card: bool = False,
+    external: bool = False,
 ) -> int:
     """Create a task and the event that wakes its agent. `origin` is the thread it started in;
     with `card`, that thread shows a live card of the task. A task for a person (`@Name`)
@@ -703,7 +739,9 @@ def add_task(
     if origin and card:
         add_message(tx, origin, "task", str(task_id), agent=agent)
     if not is_person(agent):
-        add_event(tx, agent, task_thread(task_id), "task", brief, source=requested_by)
+        add_event(
+            tx, agent, task_thread(task_id), "task", brief, source=requested_by, external=external
+        )
     add_message(
         tx,
         task_thread(task_id),
@@ -776,6 +814,18 @@ def set_task_status(tx: Tx, task_id: int, status: str, result: str | None = None
             r=result,
             i=task_id,
         )
+
+
+def ancestors(db: LiteWriter, task_id: int) -> list[int]:
+    """The ids of a task's parent, its parent's parent, and so on."""
+    return db.query(
+        "WITH RECURSIVE up(id, parent_id) AS ("
+        " SELECT id, parent_id FROM tasks WHERE id = :i"
+        " UNION ALL SELECT t.id, t.parent_id FROM tasks t JOIN up ON t.id = up.parent_id)"
+        " SELECT id FROM up WHERE id != :i",
+        int,
+        i=task_id,
+    )
 
 
 def task_depth(db: LiteWriter, task_id: int) -> int:
@@ -1696,3 +1746,86 @@ def remind(tx: Tx, a: Action) -> None:
     tx.execute("UPDATE actions SET reminded = 1 WHERE id = :i", i=a.id)
     where = f" ({a.source})" if a.source else ""
     add_message(tx, ME, "system", f"Reminder: {a.text}{where}", agent="")
+
+
+# Who calls the API: run tokens, browser sessions, one-time open keys ----------------
+
+
+@dataclass(frozen=True, slots=True)
+class RunToken:
+    run_id: int | None
+    agent: str
+    task_id: int | None
+    thread: str
+
+
+def add_run_token(
+    tx: Tx, digest: str, run_id: int | None, agent: str, task_id: int | None, thread: str
+) -> None:
+    tx.execute(
+        "INSERT INTO run_tokens (hash, run_id, agent, task_id, thread)"
+        " VALUES (:h, :r, :a, :t, :th)",
+        h=digest,
+        r=run_id,
+        a=agent,
+        t=task_id,
+        th=thread,
+    )
+
+
+def get_run_token(db: LiteWriter | Tx, digest: str) -> RunToken | None:
+    return db.one(
+        "SELECT run_id, agent, task_id, thread FROM run_tokens WHERE hash = :h",
+        RunToken,
+        h=digest,
+    )
+
+
+def drop_run_token(tx: Tx, digest: str) -> None:
+    tx.execute("DELETE FROM run_tokens WHERE hash = :h", h=digest)
+
+
+def add_web_session(tx: Tx, digest: str, days: int) -> None:
+    tx.execute("DELETE FROM web_sessions WHERE expires <= datetime('now')")
+    tx.execute(
+        "INSERT INTO web_sessions (hash, expires) VALUES (:h, datetime('now', :d))",
+        h=digest,
+        d=f"+{days} days",
+    )
+
+
+def web_session_left(db: LiteWriter | Tx, digest: str) -> float | None:
+    """Days until the session ends; None when there is no such session (or it ended)."""
+    return db.one(
+        "SELECT julianday(expires) - julianday('now') FROM web_sessions"
+        " WHERE hash = :h AND expires > datetime('now')",
+        float,
+        h=digest,
+    )
+
+
+def renew_web_session(tx: Tx, digest: str, days: int) -> None:
+    tx.execute(
+        "UPDATE web_sessions SET expires = datetime('now', :d) WHERE hash = :h",
+        h=digest,
+        d=f"+{days} days",
+    )
+
+
+def add_open_key(tx: Tx, digest: str, seconds: int) -> None:
+    tx.execute("DELETE FROM open_keys WHERE expires <= datetime('now')")
+    tx.execute(
+        "INSERT INTO open_keys (hash, expires) VALUES (:h, datetime('now', :s))",
+        h=digest,
+        s=f"+{seconds} seconds",
+    )
+
+
+def use_open_key(tx: Tx, digest: str) -> bool:
+    """True once for a key that is still good: the key is gone after it."""
+    found = tx.one(
+        "DELETE FROM open_keys WHERE hash = :h RETURNING expires > datetime('now')",
+        int,
+        h=digest,
+    )
+    return bool(found)

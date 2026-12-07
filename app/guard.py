@@ -5,37 +5,45 @@ Two locks, both on every request:
 - The Host header must name this machine (127.0.0.1, localhost, ::1). A page on another site
   that points its own domain at 127.0.0.1 (DNS rebinding) sends its own host name, so it is
   refused before it can read anything.
-- Every page needs the web key cookie. `bench open` (and `bench serve`) opens
-  `/open?key=<web key>`; that sets the cookie (HttpOnly, SameSite=Lax) and goes to the log.
-  Another site cannot send it with a post, and another user of the laptop has no key.
+- Every page needs a session cookie. `bench open` (and `bench serve`) asks the API for a
+  one-time key (good for two minutes) and opens `/open?key=<key>`. That key starts a session:
+  a random id in the cookie `bench_<port>_session` (HttpOnly, SameSite=Strict), its SHA-256 in
+  the database. A session lasts 30 days after its last use. The key works once, so a key in
+  the browser's history opens nothing, and a cookie for one port does not open another.
 
-The JSON API keeps its own lock (the bearer token in `.bench/token`), so `/api` needs no cookie,
-only the right host. Static files carry no data and need neither.
+The JSON API keeps its own lock (a bearer token), so `/api` needs no cookie, only the right
+host. Static files carry no data and need neither.
 """
 
 import hashlib
-import hmac
+import secrets
 from collections.abc import Callable
 from contextvars import ContextVar
 from pathlib import Path
 
+from litewriter import LiteWriter
 from stario import Context, Handler, Writer, h
 from stario.cookies import set_cookie
 
+from app import data
 from app.workspace import Workspace
 
-COOKIE = "bench_key"
 LOCAL = ("127.0.0.1", "localhost", "::1")
 OPEN = "/open"
 PUBLIC = ("/static/", "/fonts/", "/favicon")
+SESSION_DAYS = 30
+OPEN_KEY_SECONDS = 120
 # The workspace folder of that request: paths in answers become links to its files.
 HOME: ContextVar[Path | None] = ContextVar("bench_home", default=None)
 
 
-def web_key(token: str) -> str:
-    """The key in the `bench open` URL: derived from the API token, so the token itself never
-    lands in the browser's history."""
-    return hmac.new(token.encode(), b"bench-web", hashlib.sha256).hexdigest()[:40]
+def cookie_name(port: int | str) -> str:
+    """One cookie name per port: a session for one Bench does not open another."""
+    return f"bench_{port}_session"
+
+
+def digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
 def host_ok(host: str) -> bool:
@@ -48,8 +56,29 @@ def host_ok(host: str) -> bool:
     return name in LOCAL or name.endswith(".localhost")
 
 
-def open_url(base: str, ws: Workspace) -> str:
-    return f"{base.rstrip('/')}{OPEN}?key={web_key(ws.token())}"
+async def mint_open_key(db: LiteWriter) -> str:
+    """A one-time key for /open: it works once, for two minutes."""
+    key = secrets.token_urlsafe(24)
+    await db.write(data.add_open_key, digest(key), OPEN_KEY_SECONDS)
+    return key
+
+
+def open_url(base: str, key: str) -> str:
+    return f"{base.rstrip('/')}{OPEN}?key={key}"
+
+
+async def start_session(db: LiteWriter, w: Writer, port: int | str) -> str:
+    """A new session for this browser: the id goes in the cookie, its hash in the database."""
+    sid = secrets.token_urlsafe(32)
+    await db.write(data.add_web_session, digest(sid), SESSION_DAYS)
+    _cookie(w, port, sid)
+    return sid
+
+
+def _cookie(w: Writer, port: int | str, sid: str) -> None:
+    set_cookie(
+        w, cookie_name(port), sid, max_age=SESSION_DAYS * 86400, httponly=True, samesite="strict"
+    )
 
 
 def _locked(w: Writer) -> None:
@@ -69,8 +98,9 @@ def _locked(w: Writer) -> None:
     )
 
 
-def guard(ws: Workspace) -> Callable[[Handler], Handler]:
-    """The middleware: host first, then the cookie (or the key in /open)."""
+def guard(ws: Workspace, db: LiteWriter, port: int | str) -> Callable[[Handler], Handler]:
+    """The middleware: host first, then the session cookie (or the key in /open)."""
+    name = cookie_name(port)
 
     def middleware(inner: Handler) -> Handler:
         async def handler(c: Context, w: Writer) -> None:
@@ -87,13 +117,17 @@ def guard(ws: Workspace) -> Callable[[Handler], Handler]:
             ):
                 await inner(c, w)
                 return
-            key = web_key(ws.token())
-            if not hmac.compare_digest(c.req.cookies.get(COOKIE, ""), key):
+            sid = c.req.cookies.get(name, "")
+            left = data.web_session_left(db, digest(sid)) if sid else None
+            if left is None:
                 if c.req.headers.get("datastar-request"):
                     w.text("Bench is locked: run `bench open`.", status=401)
                 else:
                     _locked(w)
                 return
+            if left < SESSION_DAYS - 1:  # in use: it lasts 30 days from now (once a day)
+                await db.write(data.renew_web_session, digest(sid), SESSION_DAYS)
+                _cookie(w, port, sid)
             await inner(c, w)
 
         return handler
@@ -101,14 +135,13 @@ def guard(ws: Workspace) -> Callable[[Handler], Handler]:
     return middleware
 
 
-def open_page(ws: Workspace) -> Handler:
-    """GET /open?key=...: the right key sets the cookie and goes to the log."""
+def open_page(db: LiteWriter, port: int | str) -> Handler:
+    """GET /open?key=...: a good one-time key starts a session and goes to the log."""
 
     async def handler(c: Context, w: Writer) -> None:
-        key = web_key(ws.token())
         sent = c.req.query.get("key", "")
-        if sent and hmac.compare_digest(sent, key):
-            set_cookie(w, COOKIE, key, max_age=31_536_000, samesite="lax")
+        if sent and await db.write(data.use_open_key, digest(sent)):
+            await start_session(db, w, port)
             w.redirect("/", 303)
             return
         _locked(w)

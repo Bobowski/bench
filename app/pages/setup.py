@@ -314,7 +314,7 @@ class SetupPage:
         if not self.supervised:
             SSE(w).patch_signals({"_toast": "Supervisor is off: start with `bench serve`."})
             return
-        self.engine.request_rollback()
+        await self.engine.request_rollback()
         SSE(w).patch_signals({"_toast": "Rolling back…"})
 
 
@@ -874,8 +874,8 @@ def render_secrets(items: list[vault.Secret]) -> HtmlElement:
         h.P(
             {"class": "muted small"},
             "Keys and tokens your agents' tools read from the environment: an MCP server's "
-            "API key, GH_TOKEN, DATABRICKS_TOKEN. They stay on this machine in .bench/, "
-            "only for you, and never go in a prompt.",
+            "API key, GH_TOKEN, DATABRICKS_TOKEN. They stay on this machine in the OS keychain, "
+            "out of the agents' reach, and never go in a prompt.",
         ),
         h.Ul(
             {"class": "rows"},

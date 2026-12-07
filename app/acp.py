@@ -15,6 +15,7 @@ from typing import Any, cast
 
 from stario.json import dumps, loads
 
+from app import procs
 from app.providers import MODEL_FLAG, RunRequest, RunState
 
 PROTOCOL = 1
@@ -74,6 +75,17 @@ class Client:
         return await future
 
     async def read_loop(self) -> None:
+        """Read the agent's lines. However it ends (also a line over the limit or a broken
+        stream), every call that waits gets an error, so the conversation ends too."""
+        try:
+            await self._read()
+        finally:
+            for f in self.pending.values():
+                if not f.done():
+                    f.set_exception(AcpError("the agent stopped"))
+            self.pending.clear()
+
+    async def _read(self) -> None:
         assert self.proc.stdout is not None
         async for raw in self.proc.stdout:
             line = raw.decode(errors="replace").strip()
@@ -95,10 +107,6 @@ class Client:
                     f.set_exception(AcpError(str(err.get("message", err)), int(err.get("code", 0))))
                 else:
                     f.set_result(_d(msg.get("result")))
-        for f in self.pending.values():
-            if not f.done():
-                f.set_exception(AcpError("the agent stopped"))
-        self.pending.clear()
 
     async def on_request(self, msg: dict[str, Any]) -> None:
         params = _d(msg.get("params"))
@@ -259,10 +267,4 @@ async def _close(proc: asyncio.subprocess.Process) -> None:
     try:
         await asyncio.wait_for(proc.wait(), 3)
     except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), 3)
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
+        await procs.stop(proc, 3)  # the CLI and what it started

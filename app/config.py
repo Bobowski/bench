@@ -85,11 +85,45 @@ PASS_ENV = (
 )
 
 
+# Variables that change what git or the dynamic loader runs: an agent never gets them.
+UNSAFE_ENV = re.compile(r"^(GIT_|LD_|DYLD_)")
+
+
 def agent_env(passed: tuple[str, ...] = PASS_ENV) -> dict[str, str]:
     """The environment an agent run starts with: Bench's own minus anything that looks like a
-    secret (a cloud key, a database password), except the names in `passed`."""
+    secret (a cloud key, a database password), except the names in `passed`. `GIT_*`, `LD_*`
+    and `DYLD_*` variables never go to an agent: they can change what git runs."""
     keep = set(passed)
-    return {k: v for k, v in os.environ.items() if k in keep or not SECRET_NAME.search(k)}
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not UNSAFE_ENV.match(k) and (k in keep or not SECRET_NAME.search(k))
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateStore:
+    """Where Bench keeps the API token and the secrets: outside the workspace, so an agent
+    that works in the workspace does not see them.
+
+    `keyring`: the OS keychain (macOS Keychain, Linux Secret Service) when it is there.
+    `root`: else a folder of 0600 files, `$XDG_STATE_HOME/bench` (`~/.local/state/bench`).
+    BENCH_KEYRING=0 turns the keychain off (the tests do); BENCH_STATE_ROOT moves the folder.
+    """
+
+    root: Path
+    keyring: bool
+
+    @classmethod
+    def from_env(cls) -> PrivateStore:
+        raw = os.environ.get("BENCH_STATE_ROOT", "")
+        if raw:
+            root = Path(raw).expanduser()
+        else:
+            xdg = os.environ.get("XDG_STATE_HOME", "")
+            root = (Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state") / "bench"
+        on = os.environ.get("BENCH_KEYRING", "1").strip().lower() not in ("0", "false", "no")
+        return cls(root, on)
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,6 +5,7 @@ description = "A work desk for agents: talk to one lead, it hands work to dedica
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "keyring>=25.7.0",
     "linkify-it-py>=2.2.0",
     "litewriter>=0.3.3,<0.4",
     "markdown-it-py>=4.3.0",

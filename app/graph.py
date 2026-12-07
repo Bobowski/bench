@@ -26,6 +26,7 @@ from typing import Any, cast
 
 from stario.json import dumps, loads
 
+from app.keys import write_private
 from app.workspace import GraphSource, Workspace
 
 GRAPH = "https://graph.microsoft.com/v1.0"
@@ -108,8 +109,7 @@ class GraphClient:
     def _save(self, token: dict[str, Any]) -> None:
         self.ws.state.mkdir(parents=True, exist_ok=True)
         token["expires_at"] = time.time() + int(token.get("expires_in", 3600)) - 120
-        self.token_file.write_text(dumps(token))
-        self.token_file.chmod(0o600)
+        write_private(self.token_file, dumps(token))  # 0600 from the start
 
     def access_token(self) -> str:
         if not self.token_file.exists():

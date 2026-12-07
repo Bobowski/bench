@@ -43,10 +43,14 @@ model = ""             # empty: the CLI default; or e.g. "claude-sonnet-4.5", "g
 # Agents are roles; each task is one instance of a role. Add more in Settings → Agents
 # (a head of engineering, Databricks, Fabric are add-ons). Settings:
 #   shell     programs it may run without asking you ("*" allows all: use it only in a sandbox)
-#             `git -c` is always refused; `find` is left out of read-only agents (-exec, -delete)
+#             `git -c`, `--config-env`, `--exec-path` and `git config <key> <value>` are always
+#             refused; a line with $VAR, $(...), eval or `bash -c` asks you first;
+#             `find` is left out of read-only agents (-exec, -delete)
 #   write     it may edit files
 #   push      it may run `git push` (default false: refused even when `git` is allowed)
 #   mcp       MCP servers from the provider's own config (~/.copilot/mcp-config.json, ~/.cursor/mcp.json)
+#             (only when the CLI names the server exactly; else Bench asks you)
+#   fetch     web hosts it may fetch without asking, e.g. ["docs.python.org"] (default: none)
 #   parallel  how many of its tasks run at the same time
 #   fallback  a provider that takes over when its own is at its limit or down, e.g. "claude"
 #   skills    the skills it sees, e.g. ["pr-review"] (default: all)
@@ -156,7 +160,7 @@ mail_folder = "inbox"
 
 # [self]
 # source = "~/src/bench"
-# approve = true            # an upgrade that an agent asks for waits for your yes
+# An upgrade that an agent asks for always waits for your yes.
 # checks = ["uv run ruff check .", "uv run pyrefly check", "uv run pytest -q -x"]
 # drain_timeout = "10m"     # how long to wait for running runs before the swap
 # start_timeout = "60s"
