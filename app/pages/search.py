@@ -115,7 +115,7 @@ class SearchPage:
                             "autofocus": True,
                         }
                     ),
-                    h.Button({"type": "submit", "class": "btn primary"}, icon("search"), "Search"),
+                    h.Button({"type": "submit", "class": "btn"}, icon("search"), "Search"),
                 ),
                 render_results(q, hits, files, self.db),
             )
@@ -124,14 +124,14 @@ class SearchPage:
 
 def render_results(q: str, hits: list[Hit], files: list[FileHit], db: LiteWriter) -> HtmlElement:
     if not q:
-        return h.P({"class": "muted"}, "Type a few words. Every word must match.")
+        return h.P({"class": "empty"}, "Type a few words. Every word must match.")
     if not hits and not files:
-        return h.P({"class": "empty-line"}, f"Nothing found for “{q}”.")
+        return h.P({"class": "empty"}, f"Nothing found for “{q}”.")
     groups: dict[str, list[HtmlElement]] = {}
     for hit in hits:
         groups.setdefault(hit.kind, []).append(
             h.Li(
-                {"class": "hit"},
+                {"class": "row"},
                 h.A({"href": _href(hit, db)}, h.Strong(_title(hit))),
                 " ",
                 project_chip(hit.project),
@@ -142,7 +142,7 @@ def render_results(q: str, hits: list[Hit], files: list[FileHit], db: LiteWriter
         link = MEMORY.href(query={"path": f.rel}) if f.rel.endswith(".md") else VIEW.href(f.rel)
         groups.setdefault("file", []).append(
             h.Li(
-                {"class": "hit"},
+                {"class": "row"},
                 h.A({"href": link}, h.Code(f.rel)),
                 h.P({"class": "snippet"}, f.snippet),
             )
@@ -152,7 +152,7 @@ def render_results(q: str, hits: list[Hit], files: list[FileHit], db: LiteWriter
         *[
             h.Section(
                 h.H2(KINDS[kind], h.Span({"class": "count"}, str(len(rows)))),
-                h.Ul({"class": "hits"}, *rows),
+                h.Ul({"class": "rows"}, *rows),
             )
             for kind, rows in sorted(groups.items(), key=lambda kv: list(KINDS).index(kv[0]))
         ],

@@ -75,6 +75,9 @@ DELETE_TIMER = Route("POST /schedule/{id}/delete")
 MEMORY = Route("GET /memory")
 SAVE_FILE = Route("POST /memory")
 
+# the living style page (app/pages/design.py), linked from Settings → Bench and CLI
+DESIGN = Route("GET /design")
+
 # setup
 SETUP = Route("GET /settings")
 SETUP_LIVE = Route("GET /settings/releases/live")
@@ -86,6 +89,7 @@ AVATAR = Route("POST /settings/avatars/{name}")
 AGENT_ADD = Route("POST /settings/agents")
 ADDON_ADD = Route("POST /settings/addons/{name}")
 PROVIDER_PATH = Route("POST /settings/providers/{name}")
+CONNECT = Route("POST /settings/connect/{kind}")
 SECRET_PUT = Route("POST /settings/secrets")
 SECRET_DELETE = Route("POST /settings/secrets/{name}/delete")
 NOTIFY_TEST = Route("POST /settings/notify-test")

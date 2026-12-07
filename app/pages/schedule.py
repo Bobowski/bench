@@ -11,7 +11,7 @@ from stario.markup import HtmlElement
 from app import data as db_
 from app.data import TIMER_CHANGES, Timer
 from app.engine import Engine
-from app.layout import Chrome, head, icon, project_chip, when
+from app.layout import Chrome, busy, head, icon, project_chip, when
 from app.pages.chat import agent_options
 from app.schedule import PRESETS, ScheduleError, describe, iso, next_time, parse_when
 from app.urls import ADD_TIMER, DELETE_TIMER, SCHEDULE, SCHEDULE_LIVE, TOGGLE_TIMER
@@ -111,7 +111,7 @@ class SchedulePage:
 
 def render_row(t: Timer) -> HtmlElement:
     return h.Li(
-        {"class": "task-row"},
+        {"id": f"tm{t.id}", "class": "status-row"},
         h.Span(
             {"class": "badge s-ok" if t.active else "badge s-muted"},
             icon("clock"),
@@ -154,16 +154,16 @@ def render_list(timers: list[Timer]) -> HtmlElement:
     return h.Section(
         {"id": "timers"},
         data.init(at.get(SCHEDULE_LIVE.href())),
-        h.Ul({"class": "task-rows"}, *[render_row(t) for t in timers])
+        h.Ul({"class": "rows"}, *[render_row(t) for t in timers])
         if timers
         else h.Div(
-            {"class": "empty-line"},
+            {"class": "empty"},
             h.P("Nothing scheduled yet. Start from one of these:"),
             h.Div(
                 {"class": "starters"},
                 *[
                     h.Button(
-                        {"type": "button", "class": "starter"},
+                        {"type": "button", "class": "chip-btn"},
                         data.on(
                             "click",
                             f"$prompt = {prompt!r}; $choice = {choice!r}; $custom = {custom!r};"
@@ -215,6 +215,7 @@ def render_add(settings: Settings | None) -> HtmlElement | None:
                 }
             ),
             data.on("submit", at.post(ADD_TIMER.href()), prevent=True),
+            *busy("_badd"),
             h.Textarea(
                 {
                     "rows": 3,

@@ -139,6 +139,15 @@ def add_addon(ws: Workspace, name: str, provider: str) -> list[str]:
     return added
 
 
+def use_provider(ws: Workspace, provider: str) -> None:
+    """Every agent with a table uses this provider (the worker follows the lead)."""
+    text = ws.toml.read_text()
+    for agent in ws.settings().agents:
+        if tomledit.has_table(text, f"agents.{agent}"):
+            text = tomledit.set_key(text, f"agents.{agent}", "provider", provider)
+    tomledit.write(ws.toml, text)
+
+
 def set_provider_command(ws: Workspace, provider: str, command: str) -> None:
     command = command.strip()
     if not command:

@@ -11,7 +11,7 @@ from stario.markup import HtmlElement
 
 from app import tomledit
 from app.files import IMAGES
-from app.layout import Chrome, icon, markdown
+from app.layout import AV, Chrome, busy, icon, markdown
 from app.urls import MEMORY, SAVE_FILE, VIEW
 from app.workspace import ALWAYS_READ, MAX_FILE, Workspace, WorkspaceError
 
@@ -57,7 +57,7 @@ class MemoryPage:
                     path is not None,
                     path is not None and path.exists(),
                     text,
-                    lambda name: self.chrome.av(name, "idle", 18),
+                    lambda name: self.chrome.av(name, "idle", AV.xs),
                     projects,
                     {k: self.ws.project_files(k) for k in projects},
                 ),
@@ -124,7 +124,7 @@ def render(
         "memory/index.md": "Memory index",
     }
     side: list[HtmlElement] = [
-        h.P({"class": "side-label"}, icon("pin"), "Read every run"),
+        h.P({"class": "eyebrow"}, icon("pin"), "Read every run"),
         *[_link(f, names.get(f, f), rel) for f in always],
         _link("bench.toml", "Settings (bench.toml)", rel),
     ]
@@ -134,7 +134,7 @@ def render(
         order = {k: i for i, k in enumerate(PROJECT_NAMES)}
         mine.sort(key=lambda f: (order.get(f.removeprefix(prefix), 9), f))
         side += [
-            h.P({"class": "side-label"}, icon("folder"), name),
+            h.P({"class": "eyebrow"}, icon("folder"), name),
             *[
                 _link(f, PROJECT_NAMES.get(f.removeprefix(prefix), _label(f, prefix)), rel)
                 for f in mine
@@ -154,7 +154,7 @@ def render(
             items = sorted(items, reverse=True)[:JOURNAL_DAYS]
         if items:
             side += [
-                h.P({"class": "side-label"}, title),
+                h.P({"class": "eyebrow"}, title),
                 *[
                     _link(
                         f,
@@ -206,7 +206,7 @@ def render(
                     h.P(
                         {"class": "path"},
                         rel,
-                        h.Span({"class": "pin"}, icon("pin"), "read every run")
+                        h.Span({"class": "tag"}, icon("pin"), "read every run")
                         if rel in ALWAYS_READ
                         else None,
                     ),
@@ -234,6 +234,7 @@ def render(
                     {"class": "editor"},
                     data.show("$_editing"),
                     data.on("submit", at.post(SAVE_FILE.href()), prevent=True),
+                    *busy("_bsave"),
                     h.Textarea(
                         {"rows": 24, "aria-label": "Content", "spellcheck": "false"},
                         data.bind("content"),
@@ -252,6 +253,6 @@ def render(
                 ),
             )
             if allowed
-            else h.P({"class": "alert-box"}, icon("alert"), BAD_PATH),
+            else h.P({"class": "callout bad"}, icon("alert"), BAD_PATH),
         ),
     )

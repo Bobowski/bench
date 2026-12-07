@@ -4,10 +4,15 @@ One visual language for the whole app:
 
 - a status is always a symbol plus one word (`badge`), the same on every page;
 - a time is local and short (`when`): "14:50", "Yesterday 09:10", "5 Dec 14:50";
-- an icon is a small stroke SVG (`icon`), never an emoji.
+- an icon is a small stroke SVG (`icon`), never an emoji;
+- an avatar has one of six sizes (`AV`); a request in flight marks its button (`busy`).
+
+The tokens and components are in static/css/style.css and DESIGN-SYSTEM.md; /design shows
+them all.
 """
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html import escape
@@ -21,7 +26,9 @@ from pygments.lexers import TextLexer, get_lexer_by_name
 from pygments.util import ClassNotFound
 from stario import Assets, Files, Route, classes, h
 from stario.datastar import ModuleScript, at, data
+from stario.datastar.format import SignalValue
 from stario.markup import HtmlElement, SafeString, baked, svg
+from stario.markup.types import Attrs
 
 from app import urls
 from app.avatars import Avatars
@@ -39,7 +46,7 @@ FONTS = FONT_FILES.href("fonts.css")
 # Client behaviour lives in static/js/<name>.js — each file defines app.<name>.
 SCRIPTS: tuple[str, ...] = tuple(
     ASSETS.href(f"js/{name}.js")
-    for name in ("eyes", "dictate", "popover", "attach", "rich", "notify")
+    for name in ("eyes", "dictate", "popover", "attach", "rich", "notify", "live")
 )
 # Mermaid is large: rich.js loads it only when a page shows a diagram.
 MERMAID_JS = ASSETS.href("js/vendor/mermaid.min.js")
@@ -121,7 +128,7 @@ STATUS = {
     "conn-unknown": ("?", "Not checked", "s-muted"),
     "conn-checking": ("●", "Checking", "s-run"),
     # upgrades
-    "up-approval": ("?", "Needs you", "s-warn"),
+    "up-approval": ("?", "Needs you", "s-act"),
     "up-requested": ("●", "Queued", "s-run"),
     "up-checking": ("●", "Checking", "s-run"),
     "up-draining": ("●", "Draining", "s-run"),
@@ -130,6 +137,68 @@ STATUS = {
     "up-failed": ("✕", "Failed", "s-bad"),
     "up-rejected": ("–", "Rejected", "s-muted"),
 }
+
+
+@dataclass(frozen=True, slots=True)
+class AvatarSizes:
+    """The six avatar sizes, in px. Under 48 an avatar only blinks (a busy list stays calm)."""
+
+    xs: int = 18  # chips, @mentions, the files list
+    sm: int = 24  # a line of meta, a system line, a table cell
+    md: int = 32  # a message, a row, a rail card, the agent list
+    lg: int = 40  # a conversation title, a run title
+    xl: int = 72  # an empty conversation
+    hero: int = 92  # the agent card
+
+
+AV = AvatarSizes()
+
+
+def busy(signal: str) -> tuple[Attrs, Attrs]:
+    """While the element's Datastar request runs, it has the class `is-busy` (a small spinner).
+    Put it on the element whose `data.on` sends the request: a button, or a form. A name may
+    hold any text (an agent's name): what is not a letter, digit or _ becomes _."""
+    name = re.sub(r"\W", "_", signal)
+    return data.indicator(name), data.class_("is-busy", f"${name}")
+
+
+# Speech: the agents talk to you -------------------------------------------------------
+
+Part = HtmlElement | str | None
+
+
+def meta(*parts: Part) -> HtmlElement:
+    """The line above a bubble: **name** · task #n · time. Empty parts are left out."""
+    shown = [p for p in parts if p not in (None, "")]
+    out: list[Part] = []
+    for i, p in enumerate(shown):
+        out += [" · ", p] if i else [p]
+    return h.P({"class": "msg-meta"}, *out)
+
+
+def speech(
+    mark: HtmlElement | None,
+    head: HtmlElement,
+    *content: Part,
+    after: list[HtmlElement | None] | None = None,
+    kind: str = "",
+    you_side: bool = False,
+    key: str = "",
+    signals: Mapping[str, SignalValue] | None = None,
+) -> HtmlElement:
+    """One bubble: the speaker's avatar (outside, at the bottom), the meta line, the bubble,
+    then what comes `after` it (reply chips, a form). `kind`: "" (information), "ask" (waits
+    for you: yellow), "held" (an answer you can take back: dashed). Your own messages are
+    `you_side` (right, mirrored tail). No stripes, no coloured edges: a failure shows as the
+    worried face and a red word in the meta line. `signals` are this bubble's own (kept
+    when a stream repaints it)."""
+    return h.Article(
+        {"id": key} if key else {},
+        classes("msg", {kind: bool(kind), "from-you": you_side}),
+        data.signals(signals, if_missing=True) if signals else {},
+        mark,
+        h.Div({"class": "msg-body"}, head, h.Div({"class": "bubble"}, *content), *(after or [])),
+    )
 
 
 def badge(status: str) -> HtmlElement:
@@ -405,7 +474,7 @@ class Chrome:
         )
 
     def av(
-        self, name: str, state: str = "idle", size: int = 28, label: bool = False
+        self, name: str, state: str = "idle", size: int = AV.md, label: bool = False
     ) -> HtmlElement:
         """An agent's avatar, or a plain circle before the avatars are wired. A person (a
         task's `@Name`) gets the person mark, not a bot."""
@@ -541,7 +610,7 @@ def back(route_href: str, label: str) -> HtmlElement:
     return h.A({"class": "back", "href": route_href}, icon("back"), label)
 
 
-def you(size: int = 28) -> HtmlElement:
+def you(size: int = AV.md) -> HtmlElement:
     """The user's mark in a conversation."""
     return h.Span(
         {"class": "you-mark", "style": f"width: {size}px; height: {size}px", "aria-hidden": "true"},

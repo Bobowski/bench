@@ -28,6 +28,9 @@ from typing import Any, cast
 from stario import App, Relay
 from stario.json import dumps, loads
 
+from app.catalog import CATALOG
+from app.connect import Job
+from app.connect import connect as connect_cli
 from app.workspace import Settings, Workspace, WorkspaceError
 
 GROUPS = ("Providers", "MCP servers", "Tools", "Sources")
@@ -41,11 +44,6 @@ PLAIN_TOOLS = ("git", "uv", "just", "npm", "python3", "textutil", "make")
 # On a Mac, /usr/bin holds stubs for these that only offer to install the Xcode command line
 # tools: `which` finds them on every Mac, so a check must ask xcode-select instead.
 XCRUN_STUBS = ("git", "swiftc", "make", "python3", "clang", "xcrun")
-INSTALL = {
-    "copilot": 'curl -fsSL https://gh.io/copilot-install | PREFIX="$HOME/.copilot-bin" bash',
-    "cursor": "curl https://cursor.com/install -fsS | bash",
-    "claude": "npm install -g @anthropic-ai/claude-code",
-}
 SMOKE_PROMPT = "This is a connection test from Bench. Reply with the single word OK."
 
 
@@ -385,6 +383,19 @@ class Connections:
     home: Path = field(default_factory=Path.home)
     smoking: set[str] = field(default_factory=set)
     auto_smoke: bool = True  # test a provider with a real prompt the first time it is used
+    jobs: dict[str, Job] = field(default_factory=dict)  # Connect: install, sign in, test
+
+    async def connect(self, kind: str) -> None:
+        """Install (when missing), add, sign in and test one agent CLI; the page follows."""
+        if kind not in CATALOG or ((job := self.jobs.get(kind)) and job.running):
+            return
+        job = self.jobs[kind] = Job(kind)
+
+        def changed() -> None:
+            self.relay.publish("connections", "connect")
+
+        await connect_cli(self.ws, kind, job, self.smoke, changed)
+        await self.refresh()
 
     # Smoke tests: one real run per provider, kept in .bench/smoke.json -------------
 
@@ -595,7 +606,7 @@ class Connections:
                 )
             code, out = await run([command, "--version"], 15)
             if code == 127:
-                hint = INSTALL.get(p.kind, "")
+                hint = CATALOG[p.kind].install if p.kind in CATALOG else ""
                 return Connection(
                     f"provider:{name}",
                     "Providers",
@@ -644,7 +655,14 @@ class Connections:
                 f"provider:{name}", "Providers", name, status, detail, used, name, p.kind
             )
 
-        return list(await asyncio.gather(*(one(n) for n in s.providers)))
+        rows = list(await asyncio.gather(*(one(n) for n in s.providers)))
+        have = {p.kind for p in s.providers.values()}
+        rows += [
+            Connection(f"connect:{k.kind}", "Providers", k.title, "off", "not added: press Connect")
+            for k in CATALOG.values()
+            if k.kind not in have
+        ]
+        return rows
 
     async def _mcp(self, s: Settings) -> list[Connection]:
         out: list[Connection] = []

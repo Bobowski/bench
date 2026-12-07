@@ -157,35 +157,54 @@ def _open_when_up(port: str) -> None:
 
 
 def _detect() -> list[tuple[str, str, str]]:
-    """Agent CLIs on this Mac: (kind, command, version). AWS Copilot is not GitHub Copilot."""
-    import shutil
-    import subprocess
+    """Agent CLIs on this machine: (kind, command, version). AWS Copilot is not GitHub Copilot."""
+    from app import catalog
 
     found: list[tuple[str, str, str]] = []
-    candidates = [
-        ("copilot", "~/.copilot-bin/bin/copilot"),
-        ("copilot", "copilot"),
-        ("claude", "claude"),
-        ("cursor", "cursor-agent"),
-        ("grok", "grok"),
-    ]
-    seen: set[str] = set()
-    for kind, cmd in candidates:
-        path = shutil.which(str(Path(cmd).expanduser())) or shutil.which(cmd)
-        if path is None or path in seen:
-            continue
-        seen.add(path)
-        try:
-            out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=15)
-        except OSError, subprocess.TimeoutExpired:
-            continue
-        version = (out.stdout or out.stderr).strip().splitlines()[:1]
-        if kind == "copilot" and version and version[0].startswith("copilot version:"):
-            continue  # AWS Copilot
-        found.append(
-            (kind, cmd if cmd.startswith("~") else path, version[0][:60] if version else "?")
-        )
+    for kind in catalog.CATALOG:
+        if path := catalog.find(kind):
+            found.append((kind, path, catalog.version(path)[:60] or "?"))
     return found
+
+
+def cmd_connect(a: argparse.Namespace) -> None:
+    """Install (when missing), add, sign in and test one agent CLI, here in the terminal."""
+    import asyncio
+    import subprocess
+
+    from stario import Relay
+
+    from app import catalog, configure
+    from app.connect import provider_for
+    from app.connectors import Connections
+    from app.workspace import Workspace, WorkspaceError
+
+    known = catalog.CATALOG[a.kind]
+    ws = Workspace(home())
+    path = catalog.find(a.kind)
+    if path is None:
+        print(f"Installing {known.title}: {known.install}")
+        subprocess.run(["bash", "-lc", known.install], check=False)
+        path = catalog.find(a.kind)
+        if path is None:
+            raise CliError(f"{known.title} is not installed. See {known.docs}")
+    try:
+        name = provider_for(ws, a.kind, path)
+        if a.use:
+            configure.use_provider(ws, name)
+    except WorkspaceError as e:
+        raise CliError(str(e)) from e
+    conns = Connections(ws, Relay())
+    status, detail = asyncio.run(conns.smoke(name))
+    if status != "ok":
+        print(f"Signing in: {path} {' '.join(known.login)} (finish in the browser)")
+        subprocess.run([path, *known.login], check=False)
+        status, detail = asyncio.run(conns.smoke(name))
+    print(f"{known.title}: {'works' if status == 'ok' else 'FAILED'} ({detail})")
+    if status != "ok":
+        raise CliError(f"Run `{path}` once in a terminal, then `bench connect {a.kind}` again.")
+    if not a.use:
+        print(f"Agents use it when their provider is {name!r} (or run with --use for all).")
 
 
 def _ask(question: str, default: str = "") -> str:
@@ -201,7 +220,7 @@ def cmd_setup(a: argparse.Namespace) -> None:
     """The first run: a workspace, a provider that works, a first project agent."""
     import asyncio
 
-    from app import configure, tomledit
+    from app import configure
     from app.connectors import Connections
     from app.workspace import Workspace, WorkspaceError, init_workspace
 
@@ -213,29 +232,23 @@ def cmd_setup(a: argparse.Namespace) -> None:
     found = _detect()
     if not found:
         print(
-            "No agent CLI found. Install one, sign in once, then run `bench setup` again:\n"
-            '  GitHub Copilot CLI: curl -fsSL https://gh.io/copilot-install | PREFIX="$HOME/.copilot-bin" bash\n'
-            "  Claude Code:        npm install -g @anthropic-ai/claude-code\n"
-            "  Cursor CLI:         curl https://cursor.com/install -fsS | bash"
+            "No agent CLI found. Bench installs one and signs you in:\n"
+            "  bench connect copilot     GitHub Copilot CLI\n"
+            "  bench connect grok        Grok Build\n"
+            "  bench connect claude      Claude Code\n"
+            "  bench connect cursor      Cursor CLI\n"
+            "Then run `bench setup` again."
         )
         return
-    print("Agent CLIs on this Mac:")
+    print("Agent CLIs on this machine:")
     for i, (kind, cmd, version) in enumerate(found, 1):
         print(f"  {i}. {kind:<8} {cmd}  ({version})")
     pick = _ask("Which one should the agents use", "1")
     kind, cmd, _ = found[int(pick) - 1 if pick.isdecimal() and 0 < int(pick) <= len(found) else 0]
     try:
-        text = ws.toml.read_text()
-        table = f"providers.{kind}"
-        if tomledit.has_table(text, table):
-            text = tomledit.set_key(text, table, "command", cmd)
-        else:
-            text = tomledit.add_table(text, table, {"kind": kind, "command": cmd})
-        for agent in ws.settings().agents:
-            # The built-in worker has no table: it takes the lead's provider.
-            if tomledit.has_table(text, f"agents.{agent}"):
-                text = tomledit.set_key(text, f"agents.{agent}", "provider", kind)
-        tomledit.write(ws.toml, text)
+        from app.connect import provider_for
+
+        configure.use_provider(ws, provider_for(ws, kind, cmd))
     except WorkspaceError as e:
         raise CliError(str(e)) from e
     print(f"All agents use {kind} ({cmd}).")
@@ -245,7 +258,7 @@ def cmd_setup(a: argparse.Namespace) -> None:
         status, detail = asyncio.run(Connections(ws, Relay()).smoke(kind))
         print(f"  {'OK' if status == 'ok' else 'FAILED'}: {detail}")
         if status != "ok":
-            print(f"  Fix it, then run `bench doctor`. Run `{cmd}` once in a terminal to sign in.")
+            print(f"  Run `bench connect {kind}`: it signs you in and tests again.")
     slug = _ask("Your first project gets its own agent. A short name like acme-bi (Enter to skip)")
     if slug:
         name = _ask("The project's full name", slug)
@@ -951,6 +964,11 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("id", type=int)
     s.add_argument("answer", nargs="+")
     s.set_defaults(fn=cmd_answer)
+
+    s = sub.add_parser("connect", help="install, sign in and test an agent CLI")
+    s.add_argument("kind", choices=["copilot", "grok", "claude", "cursor"])
+    s.add_argument("--use", action="store_true", help="make every agent use it")
+    s.set_defaults(fn=cmd_connect)
 
     secret = sub.add_parser("secret", help="keys and tokens for the agents' tools").add_subparsers(
         dest="secret_cmd", required=True

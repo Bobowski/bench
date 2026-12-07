@@ -17,6 +17,7 @@ from app.layout import ASSETS, FONT_FILES, Chrome
 from app.notify import Notifier
 from app.pages.branches import BranchesPage
 from app.pages.chat import ChatPage, LogPage, Talk
+from app.pages.design import DesignPage
 from app.pages.memory import MemoryPage
 from app.pages.output import OutputPage
 from app.pages.runs import RunsPage
@@ -68,6 +69,7 @@ async def bootstrap(app: App, span: Span):
         BranchesPage(ws, db, chrome, engine).register(app)
         OutputPage(ws, db, chrome).register(app)
         SearchPage(ws, db, chrome).register(app)
+        DesignPage(chrome).register(app)
         SetupPage(ws, db, engine, config.bench_supervised, connections, relay, chrome).register(app)
         if config.bench_engine:
             engine.start(app)

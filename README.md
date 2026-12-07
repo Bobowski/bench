@@ -16,7 +16,7 @@ The design and the sources behind it are in [DESIGN.md](DESIGN.md).
 
 Bench needs three things from you, all in Settings:
 
-1. **Providers.** The agent CLIs you have (`bench setup` finds them and sends each a test prompt). Settings → Connections shows which ones work.
+1. **Providers.** Settings → Connections → Connect, or `bench connect copilot|grok|claude|cursor`. Bench runs the CLI's official installer when it is missing, adds it to `bench.toml`, runs its sign-in (the browser opens; the link and the one-time code also show in Bench), and sends one test prompt. `--use` makes every agent use it.
 2. **MCP servers.** The servers you set up in each CLI's own config (`~/.copilot/mcp-config.json`, `~/.cursor/mcp.json`, `~/.claude.json`). Bench lists them in Settings → Connections, tests them, and lets an agent use the ones on its `mcp` list.
 3. **Secrets.** The keys and tokens those tools read from the environment: `GH_TOKEN`, an MCP server's API key, `DATABRICKS_TOKEN`. Set them in Settings → Secrets or with `bench secret set NAME`. They stay in `.bench/secrets.json` (readable only by you), go to the agents you name (or all), and never go in a prompt or show again.
 
@@ -50,7 +50,16 @@ Export the root certificate from Keychain Access (System Roots or your company's
 
 ## Providers
 
-Install at least one agent CLI and sign in. Then set it in `~/Bench/bench.toml`.
+The quick way: `bench connect copilot` (or `grok`, `claude`, `cursor`), or the Connect button in Settings → Connections. It installs, signs in and tests in one step:
+
+| CLI | Installer it runs | Sign-in it runs |
+| --- | --- | --- |
+| GitHub Copilot CLI | `curl -fsSL https://gh.io/copilot-install \| PREFIX="$HOME/.copilot-bin" bash` | `copilot login` |
+| Grok Build | `curl -fsSL https://x.ai/cli/unified/install.sh \| bash` | `grok login` |
+| Claude Code | `curl -fsSL https://claude.ai/install.sh \| bash` | `claude auth login` |
+| Cursor CLI | `curl https://cursor.com/install -fsS \| bash` | `cursor-agent login` |
+
+By hand: install a CLI, sign in once, then set it in `~/Bench/bench.toml`.
 
 ### GitHub Copilot CLI
 

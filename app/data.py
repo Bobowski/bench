@@ -1062,7 +1062,7 @@ def add_approval(
         k=kind,
     )
     if kind == "permission":
-        add_message(tx, thread, "system", f"{question}?", agent=agent)
+        add_message(tx, thread, "system", f"asks: {question}", agent=agent)
         return approval_id
     if task_id is not None:
         set_task_status(tx, task_id, "waiting")
@@ -1483,6 +1483,54 @@ def open_upgrades(db: LiteWriter | Tx, task_id: int) -> int:
         " AND status IN ('approval', 'requested', 'checking', 'draining', 'starting')",
         t=task_id,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class Said:
+    """The last thing an agent said in a task's thread."""
+
+    thread: str
+    body: str
+
+
+def last_words(db: LiteWriter, ids: list[int]) -> dict[int, str]:
+    """For each task: the last message of an agent in its thread (the Tasks list quotes it)."""
+    if not ids:
+        return {}
+    marks = ", ".join(f"'task:{int(i)}'" for i in ids)
+    rows = db.query(
+        "SELECT m.thread, m.body FROM messages m JOIN (SELECT thread, max(id) AS id FROM messages"
+        f" WHERE role = 'agent' AND thread IN ({marks}) GROUP BY thread) last ON m.id = last.id",
+        Said,
+    )
+    return {
+        tid: r.body.removeprefix("Asks: ")
+        for r in rows
+        if (tid := thread_task_id(r.thread)) is not None
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class Crew:
+    """One subtask's agent and status, for the small stacked avatars of a parent task."""
+
+    parent_id: int
+    agent: str
+    status: str
+
+
+def crews(db: LiteWriter, ids: list[int]) -> dict[int, list[Crew]]:
+    """For each parent task in `ids`: the agents of its subtasks, in order."""
+    if not ids:
+        return {}
+    marks = ", ".join(str(int(i)) for i in ids)
+    out: dict[int, list[Crew]] = {}
+    for c in db.query(
+        f"SELECT parent_id, agent, status FROM tasks WHERE parent_id IN ({marks}) ORDER BY id",
+        Crew,
+    ):
+        out.setdefault(c.parent_id, []).append(c)
+    return out
 
 
 def child_counts(db: LiteWriter) -> dict[int, tuple[int, int]]:

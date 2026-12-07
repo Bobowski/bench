@@ -14,19 +14,23 @@ from stario.markup import HtmlElement
 from app import configure, vault
 from app import data as db_
 from app.avatars import EYES, HATS, PALETTE, STATES, Avatars, draw
+from app.catalog import CATALOG
+from app.connect import Job
 from app.connectors import Connection, Connections
 from app.data import BOARD_CHANGES, Upgrade
 from app.engine import Engine
-from app.layout import Chrome, badge, head, icon, when
+from app.layout import AV, Chrome, badge, busy, head, icon, when
 from app.pages.start import Step, render_start, start_steps
 from app.urls import (
     ADDON_ADD,
     AGENT_ADD,
     AVATAR,
     CHAT,
+    CONNECT,
     CONNECTION_TEST,
     CONNECTIONS_LIVE,
     CONNECTIONS_REFRESH,
+    DESIGN,
     MEMORY,
     NOTIFY_TEST,
     PROVIDER_PATH,
@@ -73,6 +77,7 @@ class SetupPage:
         app.add(AGENT_ADD, self.agent_add)
         app.add(ADDON_ADD, self.addon_add)
         app.add(PROVIDER_PATH, self.provider_path)
+        app.add(CONNECT, self.connect)
         app.add(SECRET_PUT, self.secret_put)
         app.add(SECRET_DELETE, self.secret_delete)
         app.add(NOTIFY_TEST, self.notify_test)
@@ -133,6 +138,14 @@ class SetupPage:
             ok="Saved. Checking it now…",
             back="connections",
         )
+
+    async def connect(self, c: Context, w: Writer) -> None:
+        kind = c.match.params["kind"]
+        if kind not in CATALOG:
+            SSE(w).patch_signals({"_toast": f"Bench does not know {kind}."})
+            return
+        c.app.create_task(self.connections.connect(kind))
+        SSE(w).patch_signals({"_toast": f"Connecting {CATALOG[kind].title}…"})
 
     async def secret_put(self, c: Context, w: Writer) -> None:
         s = await read_signals(c.req)
@@ -197,7 +210,7 @@ class SetupPage:
 
     def conn_view(self) -> HtmlElement:
         c = self.connections
-        return render_connections(c.ordered(), c.refreshing, c.last)
+        return render_connections(c.ordered(), c.refreshing, c.last, c.jobs)
 
     def releases(self) -> HtmlElement:
         try:
@@ -235,7 +248,7 @@ class SetupPage:
         elif tab == "cli":
             body = render_cli(str(self.ws.toml))
         elif settings is None:
-            body = h.P({"class": "alert-box"}, icon("alert"), error)
+            body = h.P({"class": "callout bad"}, icon("alert"), error)
         elif tab == "agents":
             body = h.Div(
                 render_agents(settings, self.avatars),
@@ -244,7 +257,7 @@ class SetupPage:
                 render_addons(settings),
             )
         else:
-            body = h.P({"class": "empty-line"}, "No such tab.")
+            body = h.P({"class": "empty"}, "No such tab.")
         w.html(
             self.chrome.shell(
                 "settings",
@@ -254,7 +267,7 @@ class SetupPage:
                     "",
                     h.A({"class": "btn ghost", "href": RUNS.href()}, icon("activity"), "Activity"),
                 ),
-                h.Div({"class": "alert-box"}, icon("alert"), error)
+                h.Div({"class": "callout bad"}, icon("alert"), error)
                 if error and tab != "agents"
                 else None,
                 h.Nav(
@@ -315,7 +328,9 @@ GROUP_NOTES = {
 }
 
 
-def render_connections(items: list[Connection], refreshing: bool, last: str) -> HtmlElement:
+def render_connections(
+    items: list[Connection], refreshing: bool, last: str, jobs: dict[str, Job] | None = None
+) -> HtmlElement:
     groups: dict[str, list[Connection]] = {}
     for item in items:
         groups.setdefault(item.group, []).append(item)
@@ -332,9 +347,15 @@ def render_connections(items: list[Connection], refreshing: bool, last: str) -> 
             h.Div(
                 {"class": "chips"},
                 badge("conn-checking") if refreshing else None,
-                h.Span({"class": "badge s-ok"}, f"✓ {ok}") if last else badge("conn-unknown"),
-                h.Span({"class": "badge s-warn"}, f"! {warn}") if warn else None,
-                h.Span({"class": "badge s-bad"}, f"✕ {bad}") if bad else None,
+                h.Span({"class": "badge s-ok"}, h.Span({"aria-hidden": "true"}, "✓"), str(ok))
+                if last
+                else badge("conn-unknown"),
+                h.Span({"class": "badge s-warn"}, h.Span({"aria-hidden": "true"}, "!"), str(warn))
+                if warn
+                else None,
+                h.Span({"class": "badge s-bad"}, h.Span({"aria-hidden": "true"}, "✕"), str(bad))
+                if bad
+                else None,
                 h.Span(
                     {"class": "muted small"},
                     f"checked {when(last, local=True)}" if last else "not checked yet",
@@ -343,6 +364,7 @@ def render_connections(items: list[Connection], refreshing: bool, last: str) -> 
             h.Button(
                 {"class": "btn ghost"},
                 data.on("click", at.post(CONNECTIONS_REFRESH.href())),
+                *busy("_bcheck"),
                 icon("refresh"),
                 "Check now",
             ),
@@ -351,11 +373,11 @@ def render_connections(items: list[Connection], refreshing: bool, last: str) -> 
             h.Div(
                 {"class": "conn-group"},
                 h.H2(group, h.Span({"class": "muted small"}, GROUP_NOTES.get(group, ""))),
-                h.Ul({"class": "conn-rows"}, *[render_conn(c) for c in rows]),
+                h.Ul({"class": "rows"}, *[render_conn(c, jobs or {}) for c in rows]),
             )
             for group, rows in groups.items()
         ],
-        None if items else h.P({"class": "empty-line"}, "The first check runs at start."),
+        None if items else h.P({"class": "empty"}, "The first check runs at start."),
     )
 
 
@@ -369,6 +391,7 @@ def _path_form(c: Connection) -> HtmlElement:
             {"class": "card-form"},
             data.signals({key: ""}, if_missing=True),
             data.on("submit", at.post(PROVIDER_PATH.href(c.provider)), prevent=True),
+            *busy(f"_bpath_{c.provider}"),
             h.Label(
                 f"The full path of the {c.transport or c.provider} CLI",
                 h.Input({"placeholder": "~/.copilot-bin/bin/copilot"}, data.bind(key)),
@@ -378,28 +401,91 @@ def _path_form(c: Connection) -> HtmlElement:
     )
 
 
-def render_conn(c: Connection) -> HtmlElement:
+def _kind_of(c: Connection) -> str:
+    """The agent CLI a provider row is about, when Bench can connect it."""
+    if c.key.startswith("connect:"):
+        return c.key.split(":", 1)[1]
+    return c.transport if c.group == "Providers" and c.transport in CATALOG else ""
+
+
+def render_job(job: Job) -> HtmlElement:
+    """A connect as it runs: the step, the sign-in link and code, the last lines."""
+    state = {"done": "conn-ok", "failed": "conn-error"}.get(job.step, "conn-checking")
+    return h.Div(
+        {"class": "card connect-job"},
+        h.P(badge(state), " ", h.Strong(job.step.capitalize()), " ", job.detail),
+        h.P(
+            "Code: ",
+            h.Code({"class": "big-code"}, job.code),
+            " ",
+            h.A(
+                {
+                    "class": "btn small primary",
+                    "href": job.url,
+                    "target": "_blank",
+                    "rel": "noopener",
+                },
+                "Open the sign-in page",
+            )
+            if job.url
+            else None,
+        )
+        if job.code and job.running
+        else h.P(
+            h.A(
+                {
+                    "class": "btn small primary",
+                    "href": job.url,
+                    "target": "_blank",
+                    "rel": "noopener",
+                },
+                "Open the sign-in page",
+            )
+        )
+        if job.url and job.running
+        else None,
+        h.Pre({"class": "log"}, "\n".join(list(job.lines)[-6:])) if job.lines else None,
+    )
+
+
+def render_conn(c: Connection, jobs: dict[str, Job] | None = None) -> HtmlElement:
     tags = [x for x in (c.provider, c.transport) if x and x != c.name]
     testable = (c.group == "MCP servers" and c.spec and not c.spec.get("builtin")) or (
         c.group == "Providers" and c.provider and c.status != "checking"
     )
+    kind = _kind_of(c)
+    job = (jobs or {}).get(kind) if kind else None
+    can_connect = kind and not (job and job.running) and c.status in ("error", "off", "unknown")
+    # Connect is yellow only when an agent needs this CLI and it is broken.
+    urgent = c.status == "error" and bool(c.used_by)
     return h.Li(
-        {"class": "conn-row"},
+        {"id": f"conn-{c.key}", "class": "status-row"},
         badge(f"conn-{c.status}"),
         h.Div(
             h.Strong(c.name),
             *[h.Span({"class": "tag"}, t) for t in tags],
             h.P({"class": "muted small"}, c.detail),
             h.P({"class": "used"}, icon("tasks"), ", ".join(c.used_by)) if c.used_by else None,
+            render_job(job) if job else None,
         ),
         h.Div(
             {"class": "row-actions"},
+            h.Button(
+                {"class": "btn small primary" if urgent else "btn small"},
+                data.on("click", at.post(CONNECT.href(kind))),
+                *busy(f"_bconnect_{kind}"),
+                icon("plus") if c.key.startswith("connect:") else icon("refresh"),
+                "Connect" if c.key.startswith("connect:") else "Sign in",
+            )
+            if can_connect
+            else None,
             _path_form(c)
             if c.group == "Providers" and c.provider and c.status == "error"
             else None,
             h.Button(
-                {"class": "btn ghost"},
+                {"class": "btn small ghost"},
                 data.on("click", "$conn = " + dumps(c.key), at.post(CONNECTION_TEST.href())),
+                *busy(f"_btest_{c.key.replace(':', '_')}"),
                 icon("play"),
                 "Test",
             )
@@ -476,11 +562,12 @@ def render_agent_card(a: Agent, avatars: Avatars, open_editor: bool = False) -> 
     custom = look != avatars.default(a.name)
     post = AVATAR.href(a.name)
     return h.Article(
-        {"id": f"agent-{a.name}", "class": "agent-card"},
+        {"id": f"agent-{a.name}", "class": "card agent-card"},
         h.Div(
             {"class": "agent-top"},
             h.Div(
-                {"class": "agent-hero"}, avatars.draw(a.name, "idle", 92, label=True, track=True)
+                {"class": "agent-hero"},
+                avatars.draw(a.name, "idle", AV.hero, label=True, track=True),
             ),
             h.Div(
                 h.H3(
@@ -501,14 +588,14 @@ def render_agent_card(a: Agent, avatars: Avatars, open_editor: bool = False) -> 
         h.Div(
             {"class": "state-strip", "aria-label": "How it looks in each state"},
             *[
-                h.Span({"class": "state-cell"}, avatars.draw(a.name, st, 34), h.Span(st))
+                h.Span({"class": "state-cell"}, avatars.draw(a.name, st, AV.md), h.Span(st))
                 for st in STATES
             ],
         ),
         h.Details(
             {"class": "look-editor", "open": open_editor},
             h.Summary(icon("dice"), "Change hat and colour"),
-            h.P({"class": "picker-label"}, "Hat"),
+            h.P({"class": "eyebrow"}, "Hat"),
             h.Div(
                 {"class": "hat-grid"},
                 *[
@@ -518,12 +605,12 @@ def render_agent_card(a: Agent, avatars: Avatars, open_editor: bool = False) -> 
                         hat,
                         hat == look.hat,
                         label,
-                        draw(replace(look, hat=hat), "idle", 40),
+                        draw(replace(look, hat=hat), "idle", AV.lg),
                     )
                     for hat, label in HATS.items()
                 ],
             ),
-            h.P({"class": "picker-label"}, "Eyes"),
+            h.P({"class": "eyebrow"}, "Eyes"),
             h.Div(
                 {"class": "eye-row"},
                 *[
@@ -533,12 +620,12 @@ def render_agent_card(a: Agent, avatars: Avatars, open_editor: bool = False) -> 
                         e,
                         e == look.eyes,
                         EYE_NAMES[e],
-                        draw(replace(look, eyes=e), "idle", 40),
+                        draw(replace(look, eyes=e), "idle", AV.lg),
                     )
                     for e in EYES
                 ],
             ),
-            h.P({"class": "picker-label"}, "Colour"),
+            h.P({"class": "eyebrow"}, "Colour"),
             h.Div(
                 {"class": "swatches", "role": "group", "aria-label": "Colour"},
                 *[
@@ -564,7 +651,7 @@ def render_agent_card(a: Agent, avatars: Avatars, open_editor: bool = False) -> 
             h.Div(
                 {"class": "av-controls"},
                 h.Button(
-                    {"class": "btn ghost"},
+                    {"class": "btn small ghost"},
                     data.on("click", at.post(post, payload=literal({"action": "reset"}))),
                     icon("refresh"),
                     "Reset",
@@ -573,7 +660,7 @@ def render_agent_card(a: Agent, avatars: Avatars, open_editor: bool = False) -> 
                 else None,
                 h.A(
                     {
-                        "class": "btn ghost",
+                        "class": "btn small ghost",
                         "href": MEMORY.href(query={"path": f"agents/{a.name}.md"}),
                     },
                     icon("file"),
@@ -592,7 +679,7 @@ def render_add_agent(s: Settings) -> HtmlElement:
         data.preserve_attr("open"),
         h.Summary({"class": "btn primary"}, icon("plus"), "Add an agent"),
         h.Form(
-            {"class": "card-form"},
+            {"class": "card card-form"},
             data.signals(
                 {
                     "a_name": "",
@@ -607,6 +694,7 @@ def render_add_agent(s: Settings) -> HtmlElement:
                 }
             ),
             data.on("submit", at.post(AGENT_ADD.href()), prevent=True),
+            *busy("_bagent"),
             h.Div(
                 {"class": "fields"},
                 h.Label(
@@ -682,11 +770,12 @@ def render_addons(s: Settings) -> HtmlElement:
             {"class": "rows"},
             *[
                 h.Li(
-                    {"class": "addon-row"},
+                    {"class": "split-row"},
                     h.Div(h.Strong(a.name), h.P({"class": "muted small"}, a.pitch)),
                     h.Button(
                         {"type": "button", "class": "btn small"},
                         data.on("click", at.post(ADDON_ADD.href(a.name))),
+                        *busy(f"_baddon_{a.name}"),
                         icon("plus"),
                         "Add",
                     ),
@@ -721,14 +810,19 @@ def render_releases(
                     "✓ Self-update" if source else "○ Self-update off",
                 ),
             ),
-            h.Button(
-                {"class": "btn ghost"},
-                data.on("click", at.post(ROLLBACK.href())),
-                icon("back"),
-                "Roll back",
-            )
-            if supervised
-            else None,
+            h.Div(
+                {"class": "head-actions"},
+                design_link(),
+                h.Button(
+                    {"class": "btn ghost"},
+                    data.on("click", at.post(ROLLBACK.href())),
+                    *busy("_brollback"),
+                    icon("back"),
+                    "Roll back",
+                )
+                if supervised
+                else None,
+            ),
         ),
         h.P(
             {"class": "muted small"},
@@ -769,7 +863,7 @@ def render_releases(
             ),
         )
         if upgrades
-        else h.P({"class": "empty-line"}, "No updates yet."),
+        else h.P({"class": "empty"}, "No updates yet."),
     )
 
 
@@ -784,10 +878,10 @@ def render_secrets(items: list[vault.Secret]) -> HtmlElement:
             "only for you, and never go in a prompt.",
         ),
         h.Ul(
-            {"class": "conn-rows"},
+            {"class": "rows"},
             *[
                 h.Li(
-                    {"class": "conn-row"},
+                    {"class": "status-row"},
                     h.Code(x.name),
                     h.Span(
                         {"class": "muted small"},
@@ -804,11 +898,12 @@ def render_secrets(items: list[vault.Secret]) -> HtmlElement:
             ],
         )
         if items
-        else h.P({"class": "empty-line"}, "No secrets yet."),
+        else h.P({"class": "empty"}, "No secrets yet."),
         h.Form(
-            {"class": "card-form"},
+            {"class": "card card-form"},
             data.signals({"s_name": "", "s_value": "", "s_agents": ""}),
             data.on("submit", at.post(SECRET_PUT.href()), prevent=True),
+            *busy("_bsecret"),
             h.Div(
                 {"class": "fields"},
                 h.Label(
@@ -835,9 +930,18 @@ def render_secrets(items: list[vault.Secret]) -> HtmlElement:
     )
 
 
+def design_link() -> HtmlElement:
+    """The living style page: every token and component, for checking new work."""
+    return h.A({"class": "btn small", "href": DESIGN.href()}, icon("image"), "Design system")
+
+
 def render_cli(toml: str) -> HtmlElement:
     return h.Section(
-        h.P({"class": "muted small"}, "Config: ", h.Code(toml)),
+        h.Div(
+            {"class": "section-head"},
+            h.P({"class": "muted small"}, "Config: ", h.Code(toml)),
+            design_link(),
+        ),
         h.Pre(
             {"class": "log"},
             'bench say "what is open on acme?"      talk to the lead\n'

@@ -11,7 +11,7 @@ from app import data as db_
 from app.avatars import state_of
 from app.data import Run, thread_task_id
 from app.engine import Engine
-from app.layout import Chrome, back, badge, head, icon, took, when
+from app.layout import AV, Chrome, back, badge, busy, head, icon, took, when
 from app.pages.proofview import money, render_steps
 from app.runlog import RunView, read_run
 from app.urls import CHAT, DM, HOME, RUN, RUN_LIVE, RUN_STOP, RUNS, SETUP, TASK
@@ -67,7 +67,7 @@ class RunsPage:
                     {"class": "page-head"},
                     h.H1(
                         {"class": "with-av"},
-                        self.chrome.av(run.agent, state_of(run.status), 48, True),
+                        self.chrome.av(run.agent, state_of(run.status), AV.lg, True),
                         f"Run {run.id} · {run.agent}",
                     ),
                 ),
@@ -117,7 +117,7 @@ def where(r: Run, cls: str = "") -> HtmlElement:
 
 def render_table(runs: list[Run], ui: Chrome) -> HtmlElement:
     if not runs:
-        return h.P({"class": "empty-line"}, "No runs yet.")
+        return h.P({"class": "empty"}, "No runs yet.")
     return h.Div(
         {"class": "table-box"},
         h.Table(
@@ -138,7 +138,7 @@ def render_table(runs: list[Run], ui: Chrome) -> HtmlElement:
                         h.Td(
                             h.Span(
                                 {"class": "with-av"},
-                                ui.av(r.agent, state_of(r.status), 24),
+                                ui.av(r.agent, state_of(r.status), AV.sm),
                                 r.agent,
                             )
                         ),
@@ -169,15 +169,16 @@ def render_log(run: Run, lines: list[str], steps: RunView | None = None) -> Html
             h.Span({"class": "chip muted"}, took(run.started, run.ended)),
             h.Span({"class": "chip muted", "title": run.started}, when(run.started)),
             h.Button(
-                {"class": "btn ghost"},
+                {"class": "btn small danger"},
                 data.on("click", at.post(RUN_STOP.href(run.id))),
+                *busy("_bstop"),
                 icon("stop"),
                 "Stop",
             )
             if running
             else None,
         ),
-        h.Div({"class": "alert-box"}, icon("alert"), h.Span(run.summary))
+        h.Div({"class": "callout bad"}, icon("alert"), h.Span(run.summary))
         if run.status == "failed" and run.summary
         else None,
         render_steps(steps) if detailed and steps is not None else None,

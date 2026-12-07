@@ -102,7 +102,7 @@ def render_branches(
     found: list[tuple[str, repos.BranchInfo]], tasks: dict[int, Task]
 ) -> HtmlElement:
     if not found:
-        return h.P({"class": "empty-line"}, "No Bench branches in your project repos.")
+        return h.P({"class": "empty"}, "No Bench branches in your project repos.")
     rows = []
     for slug, b in found:
         task = tasks.get(b.task_id or 0)
@@ -116,7 +116,7 @@ def render_branches(
         payload = f"{{repo: {str(b.repo)!r}, branch: {b.branch!r}}}"
         rows.append(
             h.Li(
-                {"class": "branch-row"},
+                {"class": "split-row"},
                 h.Div(
                     h.P(h.Code(b.branch), " ", project_chip(slug)),
                     h.P(
@@ -152,4 +152,4 @@ def render_branches(
                 ),
             )
         )
-    return h.Ul({"class": "rows branch-rows"}, *rows)
+    return h.Ul({"class": "rows"}, *rows)

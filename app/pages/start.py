@@ -12,12 +12,6 @@ from app.layout import icon
 from app.urls import NOTIFY_TEST, SAY_HELLO, SETUP
 from app.workspace import Settings, Workspace
 
-INSTALL = {
-    "copilot": 'curl -fsSL https://gh.io/copilot-install | PREFIX="$HOME/.copilot-bin" bash',
-    "cursor": "curl https://cursor.com/install -fsS | bash",
-    "claude": "npm install -g @anthropic-ai/claude-code",
-    "grok": "see your Grok Build install page",
-}
 IT_REQUEST = """Subject: App registration for a personal meeting-notes tool (read only)
 
 Hello, I use a local tool (Bench) that turns my own Teams meeting transcripts into notes on
@@ -68,10 +62,10 @@ def start_steps(
             f"Your agent CLI works ({provider.kind})",
             works,
             (conn.detail if conn else "Not checked yet.")
-            + ("" if works else f" Install: {INSTALL.get(provider.kind, '')}"),
+            + ("" if works else " Connect installs it and signs you in."),
             action=h.A(
                 {"class": "btn small", "href": SETUP.href(query={"tab": "connections"})},
-                "Check and fix",
+                "Connect" if not works else "Check",
             ),
         ),
         Step(
@@ -162,7 +156,7 @@ def render_start(steps: list[Step], s: Settings | None) -> HtmlElement:
             else "You are set up. The rest is optional.",
         ),
         h.Ol(
-            {"class": "start-steps"},
+            {"class": "rows start-steps"},
             *[
                 h.Li(
                     {

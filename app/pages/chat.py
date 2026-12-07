@@ -38,14 +38,18 @@ from app.dictation import Dictation, DictationError
 from app.engine import Engine
 from app.files import IMAGES, preview
 from app.layout import (
+    AV,
     COMPOSER_KEYS,
     Chrome,
     back,
     badge,
+    busy,
     icon,
     markdown,
+    meta,
     parse_time,
     project_chip,
+    speech,
     when,
     you,
 )
@@ -616,7 +620,7 @@ def render_sidebar(
             classes("side-item", {"active": p.thread == current, "unread": bool(n)}),
             {"href": p.href},
             {"aria-current": "page"} if p.thread == current else {},
-            ui.av(p.name, states.get(p.name, "idle"), 32),
+            ui.av(p.name, states.get(p.name, "idle"), AV.md),
             h.Span(
                 {"class": "side-name"},
                 p.name,
@@ -625,7 +629,7 @@ def render_sidebar(
                 else None,
             ),
             h.Span({"class": "tag"}, "lead") if p.name == lead and p.name != "lead" else None,
-            h.Span({"class": "side-count"}, str(n)) if n else None,
+            h.Span({"class": "count"}, str(n)) if n else None,
         )
 
     return h.Nav(
@@ -642,7 +646,7 @@ def render_head(place: Place, settings: Settings, ui: Chrome) -> HtmlElement:
         mark: HtmlElement = icon("inbox")
         sub = "Notes, meetings, mail, GitHub. @name hands a note to an agent."
     else:
-        mark = ui.av(place.name, "idle", 40, label=True)
+        mark = ui.av(place.name, "idle", AV.lg, label=True)
         sub = place.about
     return h.Header(
         classes("talk-head", f"kind-{place.kind}"),
@@ -700,14 +704,14 @@ def render_filters(view: View) -> HtmlElement:
         {"class": "log-filters", "aria-label": "Filter the log"},
         *[
             h.A(
-                classes("filter", {"active": view.kind == k}),
+                classes("chip-btn", {"active": view.kind == k}),
                 {"href": HOME.href(query=view.query(kind=None if k == "all" else k, limit=None))},
                 label,
             )
             for k, label in names.items()
         ],
         h.A(
-            classes("filter", "toggle", {"active": view.open_only}),
+            classes("chip-btn", "toggle", {"active": view.open_only}),
             {"href": HOME.href(query=view.query(open=None if view.open_only else "1"))},
             icon("check"),
             "Open only",
@@ -742,13 +746,14 @@ def render_messages(
     view = view or View()
 
     def one(m: Message) -> HtmlElement | None:
+        key = f"m{m.id}"  # an id keeps a row in place when the stream repaints the list
         if m.role == "task" and m.body.isdecimal():
             t = tasks.get(int(m.body))
-            return render_task_card(t, counts, ui) if t else None
+            return render_task_card(t, counts, ui, key) if t else None
         if m.role == "item" and m.body.isdecimal():
             i = items.get(int(m.body))
-            return render_item(i, tasks.get(i.task_id or 0), settings, ui) if i else None
-        return render_message(m, ui, settings)
+            return render_item(i, tasks.get(i.task_id or 0), settings, ui, key) if i else None
+        return render_message(m, ui, settings, key)
 
     # The list is column-reverse (newest at the bottom): a day's divider goes after its
     # oldest message in the DOM, so it shows above that day.
@@ -766,7 +771,10 @@ def render_messages(
     return h.Div(
         {"id": "messages", "class": "messages", "aria-live": "polite"},
         data.init(at.get(TALK_LIVE.href(query={"thread": place.thread, **view.query()}))),
-        *[h.P({"class": "thinking"}, ui.av(a, "running", 26), f"{a} is working…") for a in working],
+        *[
+            h.P({"class": "thinking"}, ui.av(a, "running", AV.sm), f"{a} is working…")
+            for a in working
+        ],
         *shown,
         h.A(
             {"class": "older", "href": HOME.href(query=view.query(limit=view.limit + 150))}
@@ -783,7 +791,7 @@ def render_messages(
 def render_empty(place: Place, ui: Chrome) -> HtmlElement:
     if place.kind == "log":
         return h.Div(
-            {"class": "empty"},
+            {"class": "empty hero"},
             icon("inbox"),
             h.P("Your log is empty."),
             h.P(
@@ -798,15 +806,15 @@ def render_empty(place: Place, ui: Chrome) -> HtmlElement:
         )
     starters = STARTERS.get(place.name, STARTERS["*"])
     return h.Div(
-        {"class": "empty"},
-        ui.av(place.name, "idle", 72),
+        {"class": "empty hero"},
+        ui.av(place.name, "idle", AV.xl),
         h.P(f"Talk to {place.name}."),
         h.P({"class": "muted"}, place.about),
         h.Div(
             {"class": "starters"},
             *[
                 h.Button(
-                    {"type": "button", "class": "starter"},
+                    {"type": "button", "class": "chip-btn"},
                     data.on("click", f"$text = {s!r}; document.getElementById('say')?.focus()"),
                     s,
                 )
@@ -822,34 +830,33 @@ def _mark_mentions(text: str, settings: Settings) -> str:
     )
 
 
-def render_message(m: Message, ui: Chrome, settings: Settings | None = None) -> HtmlElement:
-    who = "You" if m.role == "you" else (m.agent or "Bench")
+def render_message(
+    m: Message, ui: Chrome, settings: Settings | None = None, key: str = ""
+) -> HtmlElement:
+    """A message as a bubble: yours on the right, an agent's on the left from its avatar.
+    A note from Bench is a small line. A failed chat run is the agent's own words, its
+    worried face and a red word, then Retry."""
     if m.role == "system":
-        state = (
-            "waiting"
-            if m.body.startswith("asks:")
-            else "failed"
-            if "fail" in m.body.lower()
-            else "idle"
-        )
-        mark = ui.av(m.agent, state, 22) if m.agent else icon("activity")
         failed = m.body.startswith("failed:") and db_.is_talk(m.thread) and m.agent
         if failed:
-            # One plain line, the fix if Bench knows it, then Retry and where to look.
             text = m.body.removeprefix("failed:").strip()
             first, _, rest = text.partition("\n")
-            return h.Article(
-                classes("msg", "role-system", "failed-run"),
-                mark,
-                h.Div(
-                    h.P(h.Strong(f"{m.agent} could not answer. "), first),
-                    h.Details(h.Summary("Details"), h.Pre({"class": "log"}, rest.strip()))
-                    if rest.strip()
-                    else None,
+            return speech(
+                ui.av(m.agent, "failed", AV.lg),
+                meta(
+                    h.Strong(m.agent),
+                    h.Span({"class": "failed"}, "failed"),
+                    h.Span({"class": "when"}, when(m.created)),
+                ),
+                h.P("I could not answer: ", first),
+                h.Details(h.Summary("Details"), h.Pre({"class": "log"}, rest.strip()))
+                if rest.strip()
+                else None,
+                after=[
                     h.Div(
-                        {"class": "fail-actions"},
+                        {"class": "replies"},
                         h.Button(
-                            {"type": "button", "class": "btn small primary"},
+                            {"type": "button", "class": "reply main"},
                             data.on(
                                 "click",
                                 at.post(
@@ -857,65 +864,65 @@ def render_message(m: Message, ui: Chrome, settings: Settings | None = None) -> 
                                     payload=literal({"thread": m.thread, "agent": m.agent}),
                                 ),
                             ),
+                            *busy(f"_br{m.id}"),
                             icon("refresh"),
                             "Retry",
                         ),
-                        h.A({"class": "btn small ghost", "href": RUNS_PAGE.href()}, "Run log"),
+                        h.A({"class": "reply quiet", "href": RUNS_PAGE.href()}, "Run log"),
                         h.A(
                             {
-                                "class": "btn small ghost",
+                                "class": "reply quiet",
                                 "href": SETUP_PAGE.href(query={"tab": "connections"}),
                             },
                             "Settings",
                         ),
-                    ),
-                ),
+                    )
+                ],
+                key=key,
             )
-        return h.Article(
-            classes("msg", "role-system"),
+        state = "waiting" if m.body.startswith("asks:") else "idle"
+        mark = ui.av(m.agent, state, AV.sm) if m.agent else icon("activity")
+        return h.P(
+            {"id": key} if key else {},
+            {"class": "msg-line"},
             mark,
-            h.Div(
-                h.Strong(who),
-                " ",
-                h.Span(m.body),
-                h.Span({"class": "muted"}, f" · {when(m.created)}"),
-            ),
+            h.Span(h.Strong(m.agent or "Bench"), " ", m.body),
+            h.Span({"class": "when"}, f"· {when(m.created)}"),
         )
-    body = _mark_mentions(m.body, settings) if m.role == "you" and settings else m.body
-    mark = you(36) if m.role == "you" else ui.av(m.agent or "bench", "idle", 36)
-    return h.Article(
-        classes("msg", f"role-{m.role}"),
-        mark,
-        h.Div(
-            {"class": "msg-main"},
-            h.Div(
-                {"class": "msg-head"},
-                h.Strong(who),
-                h.Span({"class": "muted when"}, when(m.created)),
-            ),
+    if m.role == "you":
+        body = _mark_mentions(m.body, settings) if settings else m.body
+        return speech(
+            you(AV.md),
+            meta(h.Strong("You"), h.Span({"class": "when"}, when(m.created))),
             h.Div({"class": "prose"}, markdown(body)),
-            message_actions(m) if m.role == "agent" and len(m.body) > 280 else None,
-        ),
+            you_side=True,
+            key=key,
+        )
+    who = m.agent or "Bench"
+    return speech(
+        ui.av(m.agent or "bench", "idle", AV.lg),
+        meta(h.Strong(who), h.Span({"class": "when"}, when(m.created))),
+        h.Div({"class": "prose"}, markdown(m.body)),
+        after=[message_actions(m) if m.role == "agent" and len(m.body) > 280 else None],
+        key=key,
     )
 
 
-def render_task_card(t: Task, counts: dict[int, tuple[int, int]], ui: Chrome) -> HtmlElement:
+def render_task_card(
+    t: Task, counts: dict[int, tuple[int, int]], ui: Chrome, key: str = ""
+) -> HtmlElement:
+    """A task started in this conversation: the agent tells you about it, live."""
     done, total = counts.get(t.id, (0, 0))
-    return h.Article(
-        classes("msg", "role-task"),
-        ui.av(t.agent, state_of(t.status), 36),
-        h.A(
-            {"class": "task-card", "href": TASK.href(t.id)},
-            h.Span({"class": "task-card-title"}, f"#{t.id} {t.title}"),
-            h.Span(
-                {"class": "task-card-meta"},
-                badge(t.status),
-                h.Span(
-                    " · ".join(x for x in (t.agent, f"{done}/{total} parts" if total else "") if x)
-                ),
-                project_chip(t.project),
-            ),
+    return speech(
+        ui.av(t.agent, state_of(t.status), AV.lg),
+        meta(h.Strong(t.agent), badge(t.status), h.Span({"class": "when"}, when(t.updated))),
+        h.A({"class": "task-link", "href": TASK.href(t.id)}, f"#{t.id} {t.title}"),
+        h.P(
+            {"class": "task-facts"},
+            f"{done}/{total} parts done" if total else "One piece of work",
+            project_chip(t.project),
         ),
+        key=key,
     )
 
 
@@ -945,12 +952,13 @@ def _agent_menu(item: Item, settings: Settings, ui: Chrome) -> HtmlElement:
     return h.Details(
         {"class": "popover"},
         data.preserve_attr("open"),  # a live repaint keeps it open
-        h.Summary({"class": "btn small"}, icon("hand"), "Hand to…"),
+        h.Summary({"class": "btn small ghost"}, icon("hand"), "Hand to…"),
         h.Form(
             {"class": "menu hand-form"},
             data.preserve_attr("style"),  # where popover.js placed it
             data.signals({who: default, want: ""}, if_missing=True),
             data.on("submit", at.post(ITEM_TASK.href(item.id)), prevent=True),
+            *busy(f"_bh{item.id}"),
             h.Input(
                 {"placeholder": "What do you want? (one line)", "aria-label": "What you want"},
                 data.bind(want),
@@ -967,14 +975,14 @@ def _agent_menu(item: Item, settings: Settings, ui: Chrome) -> HtmlElement:
 def _item_actions(item: Item, settings: Settings, ui: Chrome, page: bool = False) -> HtmlElement:
     opener = (
         h.A(
-            {"class": "btn small", "href": item.url, "target": "_blank", "rel": "noopener"},
+            {"class": "btn small ghost", "href": item.url, "target": "_blank", "rel": "noopener"},
             icon("out"),
             "Open",
         )
         if item.url
         else None
         if page
-        else h.A({"class": "btn small", "href": LOG_ITEM.href(item.id)}, icon("file"), "Open")
+        else h.A({"class": "btn small ghost", "href": LOG_ITEM.href(item.id)}, icon("file"), "Open")
     )
     done = item.status == "done"
     return h.Div(
@@ -1005,11 +1013,14 @@ def _item_task(t: Task | None, ui: Chrome) -> HtmlElement | None:
         {"class": "item-task"},
         h.A(
             {"class": "item-task-line", "href": TASK.href(t.id)},
-            ui.av(t.agent, state_of(t.status), 22),
+            ui.av(t.agent, state_of(t.status), AV.sm),
             f"#{t.id} {t.agent}",
             badge(t.status),
         ),
-        h.Div({"class": "prose item-result"}, markdown(t.result[:3000]))
+        h.Div(
+            {"class": "prose callout bad" if t.status == "failed" else "prose callout ok"},
+            markdown(t.result[:3000]),
+        )
         if t.status in ("done", "failed") and t.result
         else None,
     )
@@ -1019,19 +1030,23 @@ def _is_image(path: str) -> bool:
     return Path(path).suffix.lower() in IMAGES
 
 
-def render_item(item: Item, task: Task | None, settings: Settings, ui: Chrome) -> HtmlElement:
+def render_item(
+    item: Item, task: Task | None, settings: Settings, ui: Chrome, key: str = ""
+) -> HtmlElement:
+    """A log row: what came in. An icon tile, the title, one line, quiet actions."""
     return h.Article(
-        classes("msg", "role-item", {"is-done": item.status == "done"}),
-        h.Span({"class": f"item-mark k-{item.kind}"}, icon(KIND_ICON.get(item.kind, "file"))),
+        {"id": key} if key else {},
+        classes("log-row", {"is-done": item.status == "done"}),
+        h.Span({"class": f"tile k-{item.kind}"}, icon(KIND_ICON.get(item.kind, "file"))),
         h.Div(
-            {"class": "msg-main"},
-            h.Div(
-                {"class": "msg-head"},
+            {"class": "log-row-main"},
+            h.P(
+                {"class": "log-row-title"},
                 h.A({"class": "item-title", "href": LOG_ITEM.href(item.id)}, item.title),
                 project_chip(item.project),
                 h.Span(
-                    {"class": "muted when"},
-                    f"{KIND_WORD.get(item.kind, '')} · {when(item.created)}",
+                    {"class": "when"},
+                    f"· {KIND_WORD.get(item.kind, '').lower()} · {when(item.created)}",
                 ),
             ),
             h.A(
@@ -1086,7 +1101,7 @@ def render_item_page(
             h.Div(
                 h.H1(
                     h.Span(
-                        {"class": f"item-mark k-{item.kind}"},
+                        {"class": f"tile k-{item.kind}"},
                         icon(KIND_ICON.get(item.kind, "file")),
                     ),
                     item.title,
@@ -1128,7 +1143,7 @@ def render_composer(place: Place, settings: Settings, ui: Chrome) -> HtmlElement
 
     def chip(name: str, mark: HtmlElement | None) -> HtmlElement:
         return h.Button(
-            {"type": "button", "class": "mention", "title": f"Ask {name}"},
+            {"type": "button", "class": "chip-btn", "title": f"Ask {name}"},
             data.on(
                 "click",
                 f"$text = ($text ? $text.trimEnd() + ' ' : '') + '@{name} ';"
@@ -1144,7 +1159,7 @@ def render_composer(place: Place, settings: Settings, ui: Chrome) -> HtmlElement
         else h.Div(
             {"class": "mentions"},
             chip("all", None),
-            *[chip(a, ui.av(a, "idle", 18)) for a in settings.agents],
+            *[chip(a, ui.av(a, "idle", AV.xs)) for a in settings.agents],
         )
     )
     return h.Form(
@@ -1157,30 +1172,36 @@ def render_composer(place: Place, settings: Settings, ui: Chrome) -> HtmlElement
             at.post(SAY.href()),
             prevent=True,
         ),
+        *busy("_bsay"),
         h.Div(
-            {"class": "composer-main"},
+            {"class": "composer-row"},
             h.Textarea(
                 {"id": "say", "rows": 1, "placeholder": hint, "aria-label": hint},
                 data.bind("text"),
                 data.on("keydown", COMPOSER_KEYS),
             ),
-            chips,
+            composer_buttons(ui),
         ),
         h.Div(
-            {"class": "composer-side"},
-            h.Div(
-                {"class": "composer-buttons"},
-                attach_button(),
-                ui.mic(),
-                h.Button(
-                    {"type": "submit", "class": "btn primary send", "aria-label": "Send"},
-                    icon("send"),
-                    h.Span({"class": "btn-word"}, "Send"),
-                ),
-            ),
+            {"class": "composer-foot"},
+            chips,
             h.Span(
                 {"class": "hint"}, "⏎ send · ⇧⏎ new line · paste or drop files · ⌥Space dictate"
             ),
+        ),
+    )
+
+
+def composer_buttons(ui: Chrome) -> HtmlElement:
+    """Attach, dictate, Send: the same three buttons beside every message box."""
+    return h.Div(
+        {"class": "composer-buttons"},
+        attach_button(),
+        ui.mic(),
+        h.Button(
+            {"type": "submit", "class": "btn primary send", "aria-label": "Send"},
+            icon("send"),
+            h.Span({"class": "btn-word"}, "Send"),
         ),
     )
 
@@ -1189,7 +1210,7 @@ def attach_button() -> HtmlElement:
     return h.Button(
         {
             "type": "button",
-            "class": "attach",
+            "class": "btn ghost icon-btn",
             "title": "Attach files (or paste, or drop them here)",
             "aria-label": "Attach files",
         },

@@ -62,7 +62,7 @@ def render_proof(t: Task, p: Proof, gaps: list[str], cost: float | None) -> Html
     return h.Section(
         {"class": "proof"},
         h.H2(icon("check"), "Checked by Bench"),
-        *[h.P({"class": "gap"}, icon("alert"), g) for g in gaps],
+        *[h.P({"class": "callout bad"}, icon("alert"), g) for g in gaps],
         h.Dl(
             {"class": "facts"},
             *[
@@ -78,14 +78,14 @@ def render_proof(t: Task, p: Proof, gaps: list[str], cost: float | None) -> Html
             ],
         ),
         h.A(
-            {"class": "pr-badge", "href": p.pr, "target": "_blank", "rel": "noopener"},
+            {"class": "chip", "href": p.pr, "target": "_blank", "rel": "noopener"},
             icon("github"),
             f"PR #{p.pr.rsplit('/', 1)[-1]}",
         )
         if p.pr
         else None,
         h.Ul(
-            {"class": "commits"},
+            {"class": "rows dense"},
             *[
                 h.Li(h.Code(c.sha), " ", c.subject, h.Span({"class": "muted"}, f" · {c.when}"))
                 for c in p.commits[:12]
@@ -94,7 +94,7 @@ def render_proof(t: Task, p: Proof, gaps: list[str], cost: float | None) -> Html
         if p.commits
         else None,
         h.Ul(
-            {"class": "files-changed"},
+            {"class": "rows dense"},
             *[
                 h.Li(
                     h.Code(f.path),
@@ -151,7 +151,7 @@ def render_diff(t: Task, diff: str, p: Proof) -> HtmlElement:
             for i, (name, body, plus, minus) in enumerate(files)
         ]
         if files
-        else [h.P({"class": "empty-line"}, "No changes.")],
+        else [h.P({"class": "empty"}, "No changes.")],
     )
 
 
@@ -187,7 +187,7 @@ def render_steps(view: RunView) -> HtmlElement:
     return h.Section(
         {"class": "steps"},
         h.P({"class": "chips"}, *[h.Span({"class": "chip"}, m) for m in meta]) if meta else None,
-        h.Ol({"class": "step-list"}, *[_step(s) for s in view.steps]),
+        h.Ol({"class": "rows"}, *[_step(s) for s in view.steps]),
     )
 
 
