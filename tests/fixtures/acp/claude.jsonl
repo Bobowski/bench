@@ -1,0 +1,4 @@
+{"way":"out","line":"This is a connection test from Bench. Reply with the single word OK."}
+{"way":"in","line":"{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"7b3c-claude\",\"cwd\":\"/tmp/smoke\",\"tools\":[\"Bash\",\"Read\",\"Edit\"],\"model\":\"claude-sonnet\",\"permissionMode\":\"default\"}"}
+{"way":"in","line":"{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"OK\"}]},\"session_id\":\"7b3c-claude\"}"}
+{"way":"in","line":"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"duration_ms\":2310,\"num_turns\":1,\"result\":\"OK\",\"session_id\":\"7b3c-claude\",\"total_cost_usd\":0.0031,\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"cache_read_input_tokens\":12000}}"}

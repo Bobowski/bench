@@ -385,6 +385,7 @@ class Engine:
                 if note := await self.close_workdir(settings, task):
                     outcome = replace(outcome, answer=f"{outcome.answer}\n\n{note}".strip())
         await self.db.write(self._settle, run_id, agent_name, thread, task, outcome)
+        await self._index_run(run_id, agent_name, task.project if task else "")
         current = data.get_task(self.db, task.id) if task is not None else None
         if current is None or current.status not in OPEN_TASK_STATES:
             # "Allow for this task" ends with the task (a chat: with the run).
@@ -882,6 +883,17 @@ class Engine:
             await self.notifier.send(
                 "done", f"#{t.id} done: {t.title}", f"{where}{first}{extra}", key=f"task:{t.id}"
             )
+
+    async def _index_run(self, run_id: int, agent: str, project: str) -> None:
+        """Put the run in search: the agent's text, each tool's name and command."""
+        view = await asyncio.to_thread(read_run, self.ws.runs_dir / f"{run_id}.jsonl")
+        lines = [
+            f"{s.name} {s.summary}".strip() if s.kind == "tool" else s.summary for s in view.steps
+        ]
+        try:
+            await self.db.write(data.index_run, run_id, agent, project, "\n".join(lines))
+        except Exception as e:  # search is a help: a run never fails on it
+            self.ws.append_journal(_today(), f"{_clock()} run #{run_id} not indexed: {e}")
 
     def _run_text(self, run_id: int) -> str:
         """The raw output of a run (to find a pull request link the agent printed)."""

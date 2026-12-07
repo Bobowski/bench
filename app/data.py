@@ -184,6 +184,10 @@ def schema(tx: Tx) -> None:
     _add_column(tx, "approvals", "by", "TEXT NOT NULL DEFAULT ''")
     # A deleted timer stays 7 days, so Undo can bring it back.
     _add_column(tx, "timers", "deleted", "TEXT")
+    # Search over workspace files: the mtime each file had when it went into the index.
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS search_files (path TEXT PRIMARY KEY, mtime REAL NOT NULL)"
+    )
     # The newest notifications, for the open browser tab (app/notify.py).
     tx.execute(
         "CREATE TABLE IF NOT EXISTS notices (id INTEGER PRIMARY KEY, kind TEXT NOT NULL,"
@@ -1907,19 +1911,66 @@ def fts_query(text: str) -> str:
     return " ".join(f'"{w}"*' for w in words[:12])
 
 
-def search(db: LiteWriter, text: str, project: str = "", limit: int = 60) -> list[Hit]:
+SEARCH_KINDS = ("message", "item", "task", "run", "file")
+
+
+def search(
+    db: LiteWriter, text: str, project: str = "", limit: int = 60, kind: str = ""
+) -> list[Hit]:
     q = fts_query(text)
     if not q:
         return []
     return db.query(
         "SELECT kind, CAST(ref AS INTEGER), project, title,"
         " snippet(search, 4, '[[', ']]', ' … ', 18) FROM search"
-        " WHERE search MATCH :q AND (:p = '' OR project = :p) ORDER BY rank LIMIT :n",
+        " WHERE search MATCH :q AND (:p = '' OR project = :p) AND (:k = '' OR kind = :k)"
+        " ORDER BY rank LIMIT :n",
         Hit,
         q=q,
         p=project,
+        k=kind,
         n=limit,
     )
+
+
+def index_run(tx: Tx, run_id: int, agent: str, project: str, text: str) -> None:
+    """A run in the search index: what the agent said, the tools it used, the commands."""
+    tx.execute("DELETE FROM search WHERE kind = 'run' AND ref = :r", r=run_id)
+    if text.strip():
+        tx.execute(
+            "INSERT INTO search (kind, ref, project, title, body) VALUES ('run', :r, :p, :t, :b)",
+            r=run_id,
+            p=project,
+            t=f"Run {run_id} · {agent}",
+            b=text[:200_000],
+        )
+
+
+def index_files(tx: Tx, changed: list[tuple[str, float, str, str]], gone: list[str]) -> None:
+    """Workspace files in the search index: (path, mtime, project, text) for each new or
+    changed file; `gone` are paths no longer there."""
+    for rel in gone:
+        tx.execute("DELETE FROM search WHERE kind = 'file' AND title = :p", p=rel)
+        tx.execute("DELETE FROM search_files WHERE path = :p", p=rel)
+    for rel, mtime, project, body in changed:
+        tx.execute("DELETE FROM search WHERE kind = 'file' AND title = :p", p=rel)
+        tx.execute(
+            "INSERT INTO search (kind, ref, project, title, body) VALUES ('file', 0, :pr, :p, :b)",
+            pr=project,
+            p=rel,
+            b=body,
+        )
+        tx.execute(
+            "INSERT INTO search_files (path, mtime) VALUES (:p, :m)"
+            " ON CONFLICT (path) DO UPDATE SET mtime = excluded.mtime",
+            p=rel,
+            m=mtime,
+        )
+
+
+def indexed_files(db: LiteWriter) -> dict[str, float]:
+    rows = db.query("SELECT path || char(31) || mtime FROM search_files", str)
+    return {p: float(m) for p, m in (r.split(chr(31), 1) for r in rows)}
 
 
 # Your action items -----------------------------------------------------------------

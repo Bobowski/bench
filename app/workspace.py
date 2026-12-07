@@ -187,7 +187,7 @@ class Settings:
     max_fanout: int
     max_open_tasks: int
     max_retries: int  # failed subtasks of one task before the next one asks you first
-    ask_timeout: float  # how long a run waits for your Allow / Deny before it is a no
+    ask_timeout: float  # how long a run waits for your answer to a permission card
     providers: dict[str, Provider]
     agents: dict[str, Agent]
     drop: DropSource

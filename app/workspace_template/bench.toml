@@ -10,7 +10,10 @@ max_depth = 3          # how deep tasks may hand out tasks (lead > acme > worker
 max_fanout = 8         # open subtasks one agent may have at once
 max_open_tasks = 40    # open tasks in total: a guard against runaway delegation
 max_retries = 3        # failed subtasks of one task before the next failure waits for you
-ask_timeout = "15m"    # how long a run waits for your Allow / Deny before it is a no
+ask_timeout = "15m"    # how long a run waits for Allow once / Allow for this task / Deny
+keep_runs = "30d"      # run files in .bench/runs/ older than this go
+# daily_runs = 200     # daily limits for all agents together (also per agent); 0 = none
+# daily_cost = 20.0
 # Agents do not get environment variables that look like secrets (…TOKEN, …KEY, …PASSWORD),
 # except these, which the agent CLIs sign in with. List the ones your agents need.
 # pass_env = ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "ANTHROPIC_API_KEY"]
@@ -18,7 +21,7 @@ ask_timeout = "15m"    # how long a run waits for your Allow / Deny before it is
 # Providers are agent CLIs that are installed and signed in on this machine.
 # Bench starts them itself; it never calls a model API. Copilot, Cursor and Grok talk the
 # Agent Client Protocol: they ask before a tool call, and what the agent's lists below do not
-# allow becomes an Allow / Deny card in Needs you. Claude Code gets the lists on its command line.
+# allow becomes a card in Needs you (Allow once, Allow for this task, Deny). Claude Code gets the lists on its command line.
 
 [providers.copilot]
 kind = "copilot"
@@ -128,8 +131,9 @@ languages = ["en-US"]              # add "pl-PL" and the box gets an EN/PL switc
 # Notifications on your desktop (a Mac's Notification Center): a question for you, a failed
 # task, a finished task you asked for.
 [notify]
-desktop = true
-on = ["question", "failed", "done"]
+desktop = true                       # macOS Notification Center, Linux notify-send
+on = ["question", "failed", "reminder"]   # add "done" for finished tasks
+# ntfy = "https://ntfy.sh/<a long random topic>"   # your phone; no default topic
 
 # Sources put cards in your log. Each card can become a task. A file in drop/<agent>/
 # goes to that agent (drop/acme/ to the ACME project agent).

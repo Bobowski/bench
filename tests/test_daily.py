@@ -201,3 +201,29 @@ def test_connections_list_providers_and_mcp_first_and_fold_tools():
     assert html.index("Providers") < html.index("MCP servers") < html.index("Tools")
     assert "No MCP servers yet" in html  # shown with no provider and no server
     assert '<details class="conn-group tools-group"' in html and "make" in html
+
+
+async def test_search_finds_run_logs_and_workspace_files_with_filters(live, home):
+    from app.urls import API_TASK_NEW, RUN, SEARCH
+    from tests.test_acp import task_done
+
+    r = await live.post(
+        API_TASK_NEW.href(),
+        json={"agent": "github", "brief": "FAKE_RUN: git status --short\nFAKE_REPLY: zebrafish ok"},
+        headers=auth(home, agent="lead"),
+    )
+    await task_done(live, home, r.json()["task"])
+    (home / "projects" / "acme").mkdir(parents=True, exist_ok=True)
+    (home / "projects" / "acme" / "notes.md").write_text("The zebrafish pipeline is slow.\n")
+    page = (await live.get(SEARCH.href(query={"q": "zebrafish"}))).text
+    assert "Runs" in page and "Files" in page and "projects/acme/notes.md" in page
+    runs = (await live.get(SEARCH.href(query={"q": "git status", "kind": "run"}))).text
+    assert "· github" in runs and RUN.href(1).split("/")[1] in runs
+    assert "projects/acme/notes.md" not in runs
+    only = (await live.get(SEARCH.href(query={"q": "zebrafish", "kind": "file"}))).text
+    assert "notes.md" in only and "· github" not in only
+    # a changed file is read again; a removed one leaves the index
+    (home / "projects" / "acme" / "notes.md").unlink()
+    gone = (await live.get(SEARCH.href(query={"q": "zebrafish", "kind": "file"}))).text
+    assert "notes.md" not in gone
+    assert not await check(live, SEARCH.href(query={"q": "zebrafish"}))

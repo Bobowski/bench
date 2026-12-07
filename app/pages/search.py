@@ -10,57 +10,74 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from litewriter import LiteWriter
-from stario import App, Context, Writer, h
+from stario import App, Context, Writer, classes, h
 from stario.markup import HtmlElement
 
 from app import data as db_
 from app.data import Hit, thread_task_id
 from app.layout import Chrome, head, icon, project_chip
-from app.urls import CHAT, DM, HOME, LOG_ITEM, MEMORY, SEARCH, TASK, VIEW
-from app.workspace import Workspace
+from app.urls import CHAT, DM, HOME, LOG_ITEM, MEMORY, RUN, SEARCH, TASK, VIEW
+from app.workspace import Workspace, WorkspaceError
 
-KINDS = {"message": "Log and chat", "item": "What came in", "task": "Tasks", "file": "Files"}
+KINDS = {
+    "message": "Log and chat",
+    "item": "What came in",
+    "task": "Tasks",
+    "run": "Runs",
+    "file": "Files",
+}
 FILE_TYPES = (".md", ".txt", ".csv", ".vtt")
 
 
-@dataclass(frozen=True, slots=True)
-class FileHit:
-    rel: str
-    snippet: str
+MAX_INDEXED = 400_000  # characters of one file that go into the index
 
 
-def search_files(home: Path, text: str, project: str = "", limit: int = 30) -> list[FileHit]:
-    """Workspace files that hold every word (no index: a few thousand notes read fast)."""
-    words = [w for w in re.findall(r"\w+", text.lower()) if len(w) > 1]
-    if not words:
-        return []
-    roots = [home / "projects" / project] if project else [home]
-    out: list[FileHit] = []
-    for root in roots:
-        for path in sorted(root.rglob("*")):
-            rel = path.relative_to(home)
-            if (
-                not path.is_file()
-                or path.suffix.lower() not in FILE_TYPES
-                or any(p.startswith(".") for p in rel.parts)
-                or rel.parts[0] == "drop"
-            ):
+def scan_files(
+    home: Path, known: dict[str, float]
+) -> tuple[list[tuple[str, float, str, str]], list[str]]:
+    """Workspace text files that changed since the index saw them, and the ones that went.
+    Not hidden folders, not drop/ (its files are cards already)."""
+    changed: list[tuple[str, float, str, str]] = []
+    seen: set[str] = set()
+    for path in sorted(home.rglob("*")):
+        rel = path.relative_to(home)
+        if (
+            path.suffix.lower() not in FILE_TYPES
+            or any(p.startswith(".") for p in rel.parts)
+            or rel.parts[0] == "drop"
+            or not path.is_file()
+        ):
+            continue
+        key = rel.as_posix()
+        seen.add(key)
+        try:
+            mtime = path.stat().st_mtime
+            if known.get(key) == mtime:
                 continue
-            try:
-                body = path.read_text(errors="replace")[:400_000]
-            except OSError:
-                continue
-            low = body.lower()
-            if all(w in low for w in words):
-                at = low.find(words[0])
-                start = max(0, at - 80)
-                out.append(FileHit(rel.as_posix(), body[start : at + 160].replace("\n", " ")))
-                if len(out) >= limit:
-                    return out
-    return out
+            body = path.read_text(errors="replace")[:MAX_INDEXED]
+        except OSError:
+            continue
+        project = rel.parts[1] if rel.parts[0] == "projects" and len(rel.parts) > 2 else ""
+        changed.append((key, mtime, project, body))
+    return changed, [k for k in known if k not in seen]
+
+
+async def refresh_index(ws: Workspace, db: LiteWriter) -> None:
+    """Bring the file part of the search index up to date (only changed files are read)."""
+    changed, gone = await asyncio.to_thread(scan_files, ws.home, db_.indexed_files(db))
+    if changed or gone:
+        await db.write(db_.index_files, changed, gone)
 
 
 def _href(hit: Hit, db: LiteWriter) -> str:
+    if hit.kind == "file":
+        return (
+            MEMORY.href(query={"path": hit.title})
+            if hit.title.endswith(".md")
+            else VIEW.href(hit.title)
+        )
+    if hit.kind == "run":
+        return RUN.href(hit.ref)
     if hit.kind == "item":
         return LOG_ITEM.href(hit.ref)
     if hit.kind == "task":
@@ -94,15 +111,27 @@ class SearchPage:
     def register(self, app: App) -> None:
         app.add(SEARCH, self.show)
 
+    def _projects(self) -> list[str]:
+        try:
+            return sorted(self.ws.settings().projects)
+        except WorkspaceError:
+            return []
+
     async def show(self, c: Context, w: Writer) -> None:
         q = c.req.query.get("q", "").strip()[:200]
-        hits = db_.search(self.db, q) if q else []
-        files = await asyncio.to_thread(search_files, self.ws.home, q) if q else []
+        kind = c.req.query.get("kind", "")
+        kind = kind if kind in KINDS else ""
+        project = c.req.query.get("project", "")
+        projects = self._projects()
+        project = project if project in projects else ""
+        if q:
+            await refresh_index(self.ws, self.db)
+        hits = db_.search(self.db, q, project, 80, kind) if q else []
         w.html(
             self.chrome.shell(
                 "",
                 f"Search: {q}" if q else "Search",
-                head("Search", "Everything: the log, chats, tasks and files."),
+                head("Search", "Everything: the log, chats, tasks, runs and files."),
                 h.Form(
                     {"class": "search-page", "method": "get", "action": SEARCH.href()},
                     h.Input(
@@ -115,36 +144,58 @@ class SearchPage:
                             "autofocus": True,
                         }
                     ),
+                    h.Input({"type": "hidden", "name": "kind", "value": kind}),
+                    h.Input({"type": "hidden", "name": "project", "value": project}),
                     h.Button({"type": "submit", "class": "btn"}, icon("search"), "Search"),
                 ),
-                render_results(q, hits, files, self.db),
+                render_filters(q, kind, project, projects) if q else None,
+                render_results(q, hits, self.db),
             )
         )
 
 
-def render_results(q: str, hits: list[Hit], files: list[FileHit], db: LiteWriter) -> HtmlElement:
+def render_filters(q: str, kind: str, project: str, projects: list[str]) -> HtmlElement:
+    """What to search in (all, or one kind) and for which project."""
+
+    def href(**more: str) -> str:
+        values = {"q": q, "kind": kind, "project": project, **more}
+        return SEARCH.href(query={k: v or None for k, v in values.items()})
+
+    return h.Div(
+        {"class": "chips search-filters"},
+        h.A(classes("chip-btn", {"active": not kind}), {"href": href(kind="")}, "All"),
+        *[
+            h.A(classes("chip-btn", {"active": k == kind}), {"href": href(kind=k)}, label)
+            for k, label in KINDS.items()
+        ],
+        *[
+            h.A(
+                classes("chip-btn", {"active": p == project}),
+                {"href": href(project="" if p == project else p)},
+                p,
+            )
+            for p in projects
+        ],
+    )
+
+
+def render_results(q: str, hits: list[Hit], db: LiteWriter) -> HtmlElement:
     if not q:
         return h.P({"class": "empty"}, "Type a few words. Every word must match.")
-    if not hits and not files:
+    if not hits:
         return h.P({"class": "empty"}, f"Nothing found for “{q}”.")
     groups: dict[str, list[HtmlElement]] = {}
     for hit in hits:
         groups.setdefault(hit.kind, []).append(
             h.Li(
                 {"class": "row"},
-                h.A({"href": _href(hit, db)}, h.Strong(_title(hit))),
+                h.A(
+                    {"href": _href(hit, db)},
+                    h.Code(hit.title) if hit.kind == "file" else h.Strong(_title(hit)),
+                ),
                 " ",
                 project_chip(hit.project),
                 _snippet(hit.snippet),
-            )
-        )
-    for f in files:
-        link = MEMORY.href(query={"path": f.rel}) if f.rel.endswith(".md") else VIEW.href(f.rel)
-        groups.setdefault("file", []).append(
-            h.Li(
-                {"class": "row"},
-                h.A({"href": link}, h.Code(f.rel)),
-                h.P({"class": "snippet"}, f.snippet),
             )
         )
     return h.Div(
