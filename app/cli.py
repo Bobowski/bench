@@ -1,0 +1,1089 @@
+"""`bench`: the command line for you and for the agents.
+
+It talks to the running Bench server over its JSON API. An agent run finds the server and the
+token in BENCH_URL and BENCH_TOKEN; in your terminal, `bench` reads the token from
+$BENCH_HOME/.bench/token (BENCH_HOME defaults to ~/Bench) and the port from BENCH_PORT (7380).
+"""
+
+import argparse
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, cast
+
+from stario.json import dumps, loads
+
+from app.config import CliConfig, child_env
+
+ENV = CliConfig.from_env()
+
+
+class CliError(Exception):
+    pass
+
+
+def home() -> Path:
+    return Path(ENV.bench_home).expanduser()
+
+
+def base_url() -> str:
+    return ENV.bench_url or f"http://127.0.0.1:{ENV.bench_port}"
+
+
+def token() -> str:
+    if ENV.bench_token:
+        return ENV.bench_token
+    path = home() / ".bench" / "token"
+    if not path.exists():
+        raise CliError(f"no token at {path}: run `bench init` and `bench serve` first")
+    return path.read_text().strip()
+
+
+def call(method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    headers = {"Authorization": f"Bearer {token()}", "Content-Type": "application/json"}
+    if ENV.bench_agent:
+        headers["X-Bench-Agent"] = ENV.bench_agent
+    if ENV.bench_task:
+        headers["X-Bench-Task"] = ENV.bench_task
+    if ENV.bench_thread:
+        headers["X-Bench-Thread"] = ENV.bench_thread
+    data = dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"{base_url()}{path}", data, headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return cast(dict[str, Any], loads(r.read() or b"{}"))
+    except urllib.error.HTTPError as e:
+        try:
+            msg = str(cast(dict[str, Any], loads(e.read())).get("error", ""))
+        except ValueError, AttributeError:
+            msg = ""
+        raise CliError(f"{e.code}: {msg or e.reason}") from e
+    except urllib.error.URLError as e:
+        raise CliError(
+            f"Bench is not running at {base_url()} ({e.reason}): start it with `bench serve`"
+        ) from e
+
+
+def text_arg(value: str) -> str:
+    """'-' reads the text from stdin, so a brief can come from a file or a pipe."""
+    return sys.stdin.read() if value == "-" else value
+
+
+def show(obj: object, as_json: bool) -> None:
+    if as_json:
+        print(dumps(obj))
+
+
+# Commands -------------------------------------------------------------------------
+
+
+def cmd_init(a: argparse.Namespace) -> None:
+    from app.workspace import init_workspace
+
+    target = Path(a.path).expanduser() if a.path else home()
+    written = init_workspace(target, force=a.force)
+    print(f"Workspace: {target}")
+    for f in written:
+        print(f"  wrote {f}")
+    print("Next: `bench setup` picks your agent CLI and tests it; then `bench serve`.")
+
+
+def cmd_secret(a: argparse.Namespace) -> None:
+    """Secrets live in the workspace files, so this works without the server. An agent run may
+    not list or change them."""
+    import getpass
+
+    from app import vault
+    from app.workspace import Workspace, WorkspaceError
+
+    if ENV.bench_agent:
+        raise CliError("an agent may not read or change secrets")
+    ws = Workspace(home())
+    try:
+        if a.secret_cmd == "set":
+            value = (
+                sys.stdin.read().strip()
+                if not sys.stdin.isatty()
+                else getpass.getpass(f"{a.name}: ")
+            )
+            vault.put(ws, a.name, value, tuple(a.agent or ()))
+            print(f"{a.name} saved.")
+        elif a.secret_cmd == "rm":
+            print(f"{a.name} removed." if vault.remove(ws, a.name) else f"no secret {a.name}")
+        else:
+            for x in vault.load(ws):
+                print(f"{x.name}  {'for ' + ', '.join(x.agents) if x.agents else 'every agent'}")
+    except WorkspaceError as e:
+        raise CliError(str(e)) from e
+
+
+def _open_url(port: str = "") -> str:
+    from app.guard import open_url
+    from app.workspace import Workspace
+
+    base = f"http://127.0.0.1:{port}" if port else base_url()
+    return open_url(base, Workspace(home()))
+
+
+def cmd_open(a: argparse.Namespace) -> None:
+    """Open Bench in the browser with the web key: the pages need it."""
+    import webbrowser
+
+    url = _open_url()
+    print(url)
+    if not a.print:
+        webbrowser.open(url)
+
+
+def _open_when_up(port: str) -> None:
+    """Open the browser once the server answers (in a thread, so serve keeps running)."""
+    import socket
+    import threading
+    import webbrowser
+
+    def wait() -> None:
+        for _ in range(120):
+            with socket.socket() as s:
+                s.settimeout(0.5)
+                if s.connect_ex(("127.0.0.1", int(port))) == 0:
+                    webbrowser.open(_open_url(port))
+                    return
+            time.sleep(0.5)
+
+    threading.Thread(target=wait, daemon=True).start()
+
+
+def _detect() -> list[tuple[str, str, str]]:
+    """Agent CLIs on this Mac: (kind, command, version). AWS Copilot is not GitHub Copilot."""
+    import shutil
+    import subprocess
+
+    found: list[tuple[str, str, str]] = []
+    candidates = [
+        ("copilot", "~/.copilot-bin/bin/copilot"),
+        ("copilot", "copilot"),
+        ("claude", "claude"),
+        ("cursor", "cursor-agent"),
+        ("grok", "grok"),
+    ]
+    seen: set[str] = set()
+    for kind, cmd in candidates:
+        path = shutil.which(str(Path(cmd).expanduser())) or shutil.which(cmd)
+        if path is None or path in seen:
+            continue
+        seen.add(path)
+        try:
+            out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=15)
+        except OSError, subprocess.TimeoutExpired:
+            continue
+        version = (out.stdout or out.stderr).strip().splitlines()[:1]
+        if kind == "copilot" and version and version[0].startswith("copilot version:"):
+            continue  # AWS Copilot
+        found.append(
+            (kind, cmd if cmd.startswith("~") else path, version[0][:60] if version else "?")
+        )
+    return found
+
+
+def _ask(question: str, default: str = "") -> str:
+    shown = f" [{default}]" if default else ""
+    try:
+        got = input(f"{question}{shown}: ").strip()
+    except EOFError:
+        got = ""
+    return got or default
+
+
+def cmd_setup(a: argparse.Namespace) -> None:
+    """The first run: a workspace, a provider that works, a first project agent."""
+    import asyncio
+
+    from app import configure, tomledit
+    from app.connectors import Connections
+    from app.workspace import Workspace, WorkspaceError, init_workspace
+
+    target = home()
+    if not (target / "bench.toml").exists():
+        init_workspace(target)
+        print(f"Created the workspace {target}")
+    ws = Workspace(target)
+    found = _detect()
+    if not found:
+        print(
+            "No agent CLI found. Install one, sign in once, then run `bench setup` again:\n"
+            '  GitHub Copilot CLI: curl -fsSL https://gh.io/copilot-install | PREFIX="$HOME/.copilot-bin" bash\n'
+            "  Claude Code:        npm install -g @anthropic-ai/claude-code\n"
+            "  Cursor CLI:         curl https://cursor.com/install -fsS | bash"
+        )
+        return
+    print("Agent CLIs on this Mac:")
+    for i, (kind, cmd, version) in enumerate(found, 1):
+        print(f"  {i}. {kind:<8} {cmd}  ({version})")
+    pick = _ask("Which one should the agents use", "1")
+    kind, cmd, _ = found[int(pick) - 1 if pick.isdecimal() and 0 < int(pick) <= len(found) else 0]
+    try:
+        text = ws.toml.read_text()
+        table = f"providers.{kind}"
+        if tomledit.has_table(text, table):
+            text = tomledit.set_key(text, table, "command", cmd)
+        else:
+            text = tomledit.add_table(text, table, {"kind": kind, "command": cmd})
+        for agent in ws.settings().agents:
+            # The built-in worker has no table: it takes the lead's provider.
+            if tomledit.has_table(text, f"agents.{agent}"):
+                text = tomledit.set_key(text, f"agents.{agent}", "provider", kind)
+        tomledit.write(ws.toml, text)
+    except WorkspaceError as e:
+        raise CliError(str(e)) from e
+    print(f"All agents use {kind} ({cmd}).")
+    if _ask("Send one test prompt now to check the sign-in? (y/n)", "y").lower().startswith("y"):
+        from stario import Relay
+
+        status, detail = asyncio.run(Connections(ws, Relay()).smoke(kind))
+        print(f"  {'OK' if status == 'ok' else 'FAILED'}: {detail}")
+        if status != "ok":
+            print(f"  Fix it, then run `bench doctor`. Run `{cmd}` once in a terminal to sign in.")
+    slug = _ask("Your first project gets its own agent. A short name like acme-bi (Enter to skip)")
+    if slug:
+        name = _ask("The project's full name", slug)
+        repo = _ask("Its repo folder (Enter for none)")
+        try:
+            configure.add_project(ws, slug, name, [repo] if repo else [])
+            print(
+                f"Added the agent {slug}. Talk to it about {name}; projects/{slug}/ holds the "
+                "brief, decisions, risks and notes."
+            )
+        except WorkspaceError as e:
+            print(f"  Not added: {e}. Add it later in Settings → Agents.")
+    print("\nNext: `bench serve`. It opens Bench in your browser.")
+
+
+def cmd_doctor(a: argparse.Namespace) -> None:
+    """Check providers, tools and sources without the server running; print each fix."""
+    import asyncio
+
+    from stario import Relay
+
+    from app.connectors import Connections
+    from app.workspace import Workspace
+
+    ws = Workspace(home())
+    if not ws.exists():
+        raise CliError(f"no workspace at {home()}: run `bench setup`")
+    conns = Connections(ws, Relay(), auto_smoke=a.smoke)
+    asyncio.run(conns.refresh())
+    if a.smoke:
+        for c in list(conns.items.values()):
+            if c.group == "Providers" and c.provider and c.used_by:
+                asyncio.run(conns.test(c.key))
+    mark = {"ok": "ok  ", "warn": "WARN", "error": "FAIL", "off": "off ", "unknown": "?   "}
+    group = ""
+    bad = 0
+    for x in conns.ordered():
+        if x.group != group:
+            group = x.group
+            print(f"\n{group}")
+        users = f"  (used by {', '.join(x.used_by)})" if x.used_by else ""
+        print(f"  {mark.get(x.status, x.status)} {x.name:<22} {x.detail[:110]}{users}")
+        bad += x.status == "error" and bool(x.used_by)
+    if not a.smoke:
+        print("\n`bench doctor --smoke` also sends one test prompt to each provider in use.")
+    if bad:
+        raise CliError(f"{bad} problem(s) block your agents (FAIL with 'used by')")
+
+
+def cmd_serve(a: argparse.Namespace) -> None:
+    env = child_env()
+    env["STARIO_PORT"] = a.port or ENV.stario_port or ENV.bench_port
+    env.setdefault("STARIO_REQUESTS_MAX_BODY_BYTES", str(27 * 1024 * 1024))  # 25 MB attachments
+    env.setdefault("BENCH_HOME", str(home()))
+    if not (Path(env["BENCH_HOME"]).expanduser() / "bench.toml").exists():
+        raise CliError(f"no workspace at {env['BENCH_HOME']}: run `bench init` first")
+    print(
+        f"Bench on http://127.0.0.1:{env['STARIO_PORT']}  (workspace {env['BENCH_HOME']})",
+        flush=True,
+    )
+    if not a.no_open:
+        _open_when_up(env["STARIO_PORT"])
+    if a.direct:
+        os.execve(sys.executable, [sys.executable, "-m", "app.main"], env)
+    from app.supervisor import Supervisor
+    from app.workspace import Workspace
+
+    def say(line: str) -> None:
+        print(f"[supervisor] {line}", flush=True)
+
+    Supervisor(Workspace(Path(env["BENCH_HOME"])), env["STARIO_PORT"], env, say=say).run()
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
+def _print_messages(rows: list[dict[str, Any]]) -> int:
+    from app.layout import when
+
+    last = 0
+    for m in rows:
+        who = "you" if m["role"] == "you" else (m["agent"] or "bench")
+        if m["role"] in ("task", "item"):
+            continue  # cards in the web page
+        print(f"\n[{when(m['created'])}] {who}:\n{m['body']}")
+        last = int(m["id"])
+    return last
+
+
+def _thread_of(agent: str) -> str:
+    if not agent:
+        return "chat"
+    lead = call("GET", "/api/status")["lead"]
+    return "chat" if agent == lead else f"dm:{agent}"
+
+
+def _wait_for_reply(after: int, seconds: float, thread: str = "chat") -> int:
+    """Print messages after `after` until the agent stops working or time runs out."""
+    deadline = time.time() + seconds
+    seen_reply = False
+    while time.time() < deadline:
+        rows = call("GET", f"/api/messages?thread={thread}&after={after}")["messages"]
+        new = [m for m in rows if m["role"] != "you"]
+        after = max([after, *[int(m["id"]) for m in rows]])
+        if new:
+            _print_messages(new)
+            seen_reply = True
+        running = [r for r in call("GET", "/api/status")["running"] if r["thread"] == thread]
+        if seen_reply and not running:
+            failed = any(m["role"] == "system" and "fail" in m["body"].lower() for m in new)
+            if failed:
+                raise CliError("the agent failed (see above)")
+            return after
+        time.sleep(1.5)
+    return after
+
+
+def _last_id(thread: str = "chat") -> int:
+    rows = call("GET", f"/api/messages?thread={thread}")["messages"]
+    return int(rows[-1]["id"]) if rows else 0
+
+
+def cmd_say(a: argparse.Namespace) -> None:
+    text = text_arg(" ".join(a.text))
+    for path in a.file or []:
+        text += "\n\n" + _attach(path)
+    thread = _thread_of(a.agent or "")
+    after = _last_id(thread) if a.wait else 0
+    r = call("POST", "/api/say", {"text": text, "agent": a.agent or ""})
+    if a.wait:
+        _wait_for_reply(after, a.timeout, r.get("thread", thread))
+    else:
+        print(f"sent to {r.get('agent', 'the lead')}")
+
+
+def _attach(path: str) -> str:
+    """A file for an agent: copied into the workspace inbox, named by its path."""
+    import shutil
+
+    src = Path(path).expanduser().resolve()
+    if not src.is_file():
+        raise CliError(f"no file at {src}")
+    dest_dir = home() / "inbox" / time.strftime("%Y-%m-%d")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / src.name
+    n = 1
+    while dest.exists():
+        dest = dest_dir / f"{src.stem}-{n}{src.suffix}"
+        n += 1
+    shutil.copyfile(src, dest)
+    return f"Attached: {dest}"
+
+
+def _read_message() -> str | None:
+    """One message: a line, or several lines between \"\"\" marks (paste a trace that way).
+    None at the end of input."""
+    try:
+        first = input("\nyou> ")
+    except EOFError:
+        print()
+        return None
+    if first.strip() != '"""':
+        return first.strip()
+    lines: list[str] = []
+    while True:
+        try:
+            line = input("... ")
+        except EOFError:
+            break
+        if line.strip() == '"""':
+            break
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def cmd_chat(a: argparse.Namespace) -> None:
+    status = call("GET", "/api/status")
+    agent = a.agent or status["lead"]
+    thread = _thread_of(agent)
+    print(f'Chat with {agent}. Paste many lines between """ marks. Ctrl+D or "exit" ends.')
+    after = _last_id(thread)
+    while True:
+        asks = call("GET", "/api/approvals")["approvals"]
+        if asks:
+            print(f"\n({plural(len(asks), 'question')} for you: `bench approvals`)")
+        text = _read_message()
+        if text is None or text in ("exit", "quit"):
+            return
+        if not text.strip():
+            continue
+        call("POST", "/api/say", {"text": text, "agent": agent})
+        try:
+            after = _wait_for_reply(after, a.timeout, thread)
+        except CliError as e:
+            print(f"bench: {e}")
+
+
+def cmd_notify(a: argparse.Namespace) -> None:
+    call("POST", "/api/notify", {"text": text_arg(" ".join(a.text))})
+    print("posted")
+
+
+def cmd_task_new(a: argparse.Namespace) -> None:
+    body = {
+        "agent": a.agent or "",
+        "person": a.person or "",
+        "brief": text_arg(" ".join(a.brief)),
+        "title": a.title or "",
+        "batch": a.batch or "",
+    }
+    for path in a.file or []:
+        body["brief"] += "\n\n" + _attach(path)
+    r = call("POST", "/api/tasks", body)
+    who = a.person or a.agent or "a new worker"
+    print(f"task #{r['task']} for {who}. Its result comes back to you.")
+
+
+def cmd_task_done(a: argparse.Namespace) -> None:
+    text = text_arg(" ".join(a.result)) if a.result else ""
+    call("POST", f"/api/tasks/{a.id}/done", {"result": text, "failed": a.failed})
+    print(f"task #{a.id} {'failed' if a.failed else 'done'}; the result goes back to who asked")
+
+
+def cmd_fanout(a: argparse.Namespace) -> None:
+    """One task per brief, all in one batch: the results come back together."""
+    briefs = [b for b in (text_arg(x).strip() for x in a.briefs) if b]
+    if a.briefs == ["-"]:
+        briefs = [line.strip() for line in briefs[0].splitlines() if line.strip()] if briefs else []
+    if not briefs:
+        raise CliError("give one brief per argument, or '-' and one brief per line on stdin")
+    batch = a.batch or f"batch-{int(time.time())}"
+    # No --agent: one new worker per brief (fresh coding agents, as many as there are briefs).
+    agents = [x.strip() for x in (a.agent or "").split(",") if x.strip()] or [""]
+    ids = []
+    for agent in agents:
+        for brief in briefs:
+            title = (a.title or brief.splitlines()[0])[:70]
+            title += f" [{agent}]" if len(agents) > 1 else ""
+            r = call(
+                "POST",
+                "/api/tasks",
+                {"agent": agent, "brief": brief, "batch": batch, "title": title},
+            )
+            ids.append(f"#{r['task']}")
+    print(
+        f"batch {batch}: {plural(len(ids), 'task')} for {', '.join(x or 'workers' for x in agents)} ({', '.join(ids)}). "
+        "The results come back together when all finish."
+    )
+
+
+def cmd_task_ls(a: argparse.Namespace) -> None:
+    status = "" if a.all else a.status
+    agent = f"&agent={a.agent}" if a.agent else ""
+    rows = call("GET", f"/api/tasks?status={status}{agent}")["tasks"]
+    if a.json:
+        return show(rows, True)
+    for t in rows:
+        project = f" [{t['project']}]" if t["project"] else ""
+        print(f"#{t['id']:<4} {t['status']:<9} {t['agent']:<12}{project} {t['title']}")
+    if not rows:
+        print("no tasks")
+
+
+def cmd_task_show(a: argparse.Namespace) -> None:
+    r = call("GET", f"/api/tasks/{a.id}")
+    if a.json:
+        return show(r, True)
+    t = r["task"]
+    print(
+        f"#{t['id']} {t['title']}\n{t['status']} · {t['agent']} · project {t['project'] or '-'} · asked by {t['requested_by']}"
+    )
+    _print_messages(r["messages"])
+    for q in r["approvals"]:
+        print(f"\nQUESTION #{q['id']}: {q['question']}  options: {_options(q['options'])}")
+    if t.get("branch"):
+        where = f" in {t['workdir']}" if t.get("workdir") else ""
+        print(f"\nbranch {t['branch']}{where}")
+    if r.get("runs"):
+        print("runs: " + ", ".join(f"{x['id']} ({x['status']})" for x in r["runs"][:5]))
+    for k in r.get("children", []):
+        print(f"  subtask #{k['id']} {k['status']:<9} {k['agent']:<12} {k['title']}")
+    if t["result"]:
+        print(f"\nRESULT:\n{t['result']}")
+
+
+def cmd_task_cancel(a: argparse.Namespace) -> None:
+    call("POST", f"/api/tasks/{a.id}/cancel")
+    print(f"task #{a.id} cancelled")
+
+
+def cmd_task_retry(a: argparse.Namespace) -> None:
+    call("POST", f"/api/tasks/{a.id}/retry", {})
+    print(f"task #{a.id} runs again")
+
+
+def cmd_task_say(a: argparse.Namespace) -> None:
+    call("POST", f"/api/tasks/{a.id}/messages", {"text": text_arg(" ".join(a.text))})
+    print("sent")
+
+
+def cmd_ask(a: argparse.Namespace) -> None:
+    r = call("POST", "/api/ask", {"question": " ".join(a.question), "options": a.option or []})
+    print(f"question #{r['approval']} sent to the user. {r['note']}")
+
+
+def _options(raw: str) -> str:
+    return " ".join(f"[{o}]" for o in cast(list[str], loads(raw))) or "free text"
+
+
+def cmd_approvals(a: argparse.Namespace) -> None:
+    from app.layout import when
+
+    rows = call("GET", "/api/approvals")["approvals"]
+    if a.json:
+        return show(rows, True)
+    for q in rows:
+        where = f"task #{q['task_id']}" if q["task_id"] else "chat"
+        print(
+            f"#{q['id']} {q['agent']} ({where}, {when(q['created'])}): {q['question']}\n"
+            f"    options: {_options(q['options'])}"
+        )
+    if not rows:
+        print("no questions wait for you")
+
+
+def cmd_answer(a: argparse.Namespace) -> None:
+    call("POST", f"/api/approvals/{a.id}", {"answer": " ".join(a.answer)})
+    print("answer sent")
+
+
+def cmd_timer_add(a: argparse.Namespace) -> None:
+    r = call(
+        "POST",
+        "/api/timers",
+        {
+            "prompt": text_arg(" ".join(a.prompt)),
+            "agent": a.agent or "",
+            "cron": a.cron or "",
+            "when": a.when or "",
+        },
+    )
+    print(f"timer #{r['timer']}, next run {r['next_due']}")
+
+
+def cmd_timer_ls(a: argparse.Namespace) -> None:
+    rows = call("GET", "/api/timers")["timers"]
+    if a.json:
+        return show(rows, True)
+    for t in rows:
+        state = t["next_due"] if t["active"] else "paused"
+        print(
+            f"#{t['id']:<4} {state:<17} {t['agent']:<12} {t['cron'] or 'once':<15} {t['prompt'].splitlines()[0][:70]}"
+        )
+    if not rows:
+        print("no timers")
+
+
+def cmd_timer_rm(a: argparse.Namespace) -> None:
+    call("POST", f"/api/timers/{a.id}/delete")
+    print(f"timer #{a.id} deleted")
+
+
+def cmd_event(a: argparse.Namespace) -> None:
+    r = call(
+        "POST",
+        "/api/events",
+        {
+            "agent": a.agent or "",
+            "kind": a.kind,
+            "source": a.source,
+            "dedupe": a.dedupe or "",
+            "body": text_arg(" ".join(a.body)),
+        },
+    )
+    print("duplicate, ignored" if r["duplicate"] else "added to the inbox")
+
+
+def cmd_status(a: argparse.Namespace) -> None:
+    r = call("GET", "/api/status")
+    if a.json:
+        return show(r, True)
+    c = r["counts"]
+    print(f"Workspace {r['home']} · lead {r['lead']}")
+    print(
+        f"{plural(c['open_tasks'], 'open task')} ({c['waiting_tasks']} waiting) · "
+        f"{plural(c['pending_approvals'], 'question')} for you · {c['running']} running · "
+        f"{c['pending_events']} waiting to start"
+    )
+    width = max((len(n) for n in r["agents"]), default=8) + 2
+    for name, ag in r["agents"].items():
+        n = ag.get("running", 1 if ag["busy"] else 0)
+        state = f"{n} running" if n else "idle"
+        print(f"  {name:<{width}} {ag['provider']:<10} {state:<10} {ag['description'][:60]}")
+
+
+def cmd_log(a: argparse.Namespace) -> None:
+    """The log of a run, or of the latest run of a task; -f follows it while it runs."""
+    run_id = a.id
+    if a.task:
+        runs = call("GET", f"/api/tasks/{a.task}")["runs"]
+        if not runs:
+            raise CliError(f"task #{a.task} has no runs yet")
+        run_id = runs[0]["id"]
+    if run_id is None:
+        raise CliError("give a run id, or --task <id>")
+    shown = 0
+    while True:
+        r = call("GET", f"/api/runs/{run_id}")
+        lines = r["log"]
+        for line in lines[shown:]:
+            print(line, flush=True)
+        shown = len(lines)
+        if not a.follow or r["run"]["status"] != "running":
+            return
+        time.sleep(1.5)
+
+
+def cmd_action_add(a: argparse.Namespace) -> None:
+    body = {
+        "text": text_arg(" ".join(a.text)),
+        "owner": a.owner or "me",
+        "due": a.due or "",
+        "agent": a.agent or "",
+        "source": a.source or "",
+    }
+    r = call("POST", "/api/actions", body)
+    due = f", due {r['due'].replace('T', ' ')}" if r.get("due") else ""
+    print(f"action #{r['action']}{due}")
+
+
+def cmd_actions(a: argparse.Namespace) -> None:
+    rows = call("GET", f"/api/actions?all={'1' if a.all else ''}")["actions"]
+    if a.json:
+        return show(rows, True)
+    for x in rows:
+        due = (x["due"] or "").replace("T", " ")
+        where = f" [{x['project']}]" if x["project"] else ""
+        who = "" if x["owner"] in ("me", "you", "") else f" ({x['owner']})"
+        print(f"#{x['id']:<4} {due:<16} {x['text']}{who}{where}")
+    if not rows:
+        print("no open actions")
+
+
+def cmd_action_done(a: argparse.Namespace) -> None:
+    call("POST", f"/api/actions/{a.id}/done", {})
+    print(f"action #{a.id} done")
+
+
+def cmd_decide(a: argparse.Namespace) -> None:
+    r = call(
+        "POST",
+        "/api/note",
+        {"kind": "decision", "text": " ".join(a.text), "owner": a.by or "", "agent": a.agent or ""},
+    )
+    print(f"added to {r['file']}")
+
+
+def cmd_risk(a: argparse.Namespace) -> None:
+    r = call(
+        "POST",
+        "/api/note",
+        {
+            "agent": a.agent or "",
+            "kind": "risk",
+            "text": " ".join(a.text),
+            "impact": a.impact or "",
+            "owner": a.owner or "",
+        },
+    )
+    print(f"added to {r['file']}")
+
+
+def cmd_watch(a: argparse.Namespace) -> None:
+    """One line per question or result, for a terminal next to your editor. A question waits
+    for y (yes), n (no), d (show the diff), s (skip), or a typed answer."""
+    import select
+
+    seen: set[int] = set()
+    first = call("GET", "/api/watch")
+    since = first["now"]
+    print("Watching Bench. Ctrl+C ends.", flush=True)
+    while True:
+        r = call("GET", f"/api/watch?since={since}")
+        since = r["now"]
+        for t in r["finished"]:
+            mark = "✓" if t["status"] == "done" else "✕"
+            where = f"{t['project']} " if t["project"] else ""
+            cost = f" · ${t['cost']:.2f}" if t.get("cost") else ""
+            proof = f" · {t['proof']}" if t["proof"] else ""
+            print(
+                f"{mark} {where}#{t['id']} {t['title']}{proof}{cost}\n    {t['first']}", flush=True
+            )
+            if a.bell:
+                print("\a", end="", flush=True)
+        fresh = [q for q in r["approvals"] if q["id"] not in seen]
+        for q in fresh:
+            seen.add(q["id"])
+            where = f"task #{q['task_id']}" if q["task_id"] else "chat"
+            proof = f"\n    {q['proof']}" if q["proof"] else ""
+            options = cast(list[str], loads(q["options"])) or ["yes", "no"]
+            print(f"\n? #{q['id']} {q['agent']} ({where}): {q['question']}{proof}", flush=True)
+            print(
+                f"  [y] {options[0]}  [n] {options[-1]}  [d] diff  [s] skip, or type an answer",
+                flush=True,
+            )
+            if a.bell:
+                print("\a", end="", flush=True)
+            while True:
+                print("> ", end="", flush=True)
+                line = sys.stdin.readline().strip()
+                if line == "d" and q["task_id"]:
+                    print(call("GET", f"/api/tasks/{q['task_id']}/diff")["diff"] or "(no changes)")
+                    continue
+                if line in ("s", ""):
+                    break
+                answer = options[0] if line == "y" else options[-1] if line == "n" else line
+                call("POST", f"/api/approvals/{q['id']}", {"answer": answer})
+                print(f"  answered: {answer}", flush=True)
+                break
+        ready, _, _ = select.select([sys.stdin], [], [], a.every)
+        if ready:
+            sys.stdin.readline()  # a stray Enter
+
+
+def cmd_clean(a: argparse.Namespace) -> None:
+    r = call("POST", "/api/clean", {"dry_run": a.dry_run, "agent": a.agent or ""})
+    for line in r["done"]:
+        print(("would remove " if a.dry_run else "") + line)
+    if not r["done"]:
+        print("nothing to clean")
+
+
+def cmd_upgrade(a: argparse.Namespace) -> None:
+    r = call("POST", "/api/upgrade", {"ref": a.ref})
+    print(f"upgrade #{r['upgrade']} to {r['sha'][:10]}. {r['note']}")
+
+
+def cmd_rollback(a: argparse.Namespace) -> None:
+    print(call("POST", "/api/rollback", {})["note"])
+
+
+def cmd_releases(a: argparse.Namespace) -> None:
+    r = call("GET", "/api/upgrades")
+    if a.json:
+        return show(r, True)
+    print(f"running release {r['release'][:12]}")
+    for u in r["upgrades"]:
+        who = f"task #{u['task_id']}" if u["task_id"] else u["requested_by"]
+        print(f"#{u['id']:<4} {u['status']:<9} {u['sha'][:10]:<11} {u['ref']:<30} {who}")
+        if u["status"] == "failed" and u["detail"]:
+            print("      " + u["detail"].splitlines()[0][:110])
+
+
+def cmd_connections(a: argparse.Namespace) -> None:
+    r = (
+        call("POST", "/api/connections/refresh", {})
+        if a.refresh
+        else call("GET", "/api/connections")
+    )
+    if a.json:
+        return show(r, True)
+    mark = {
+        "ok": "ok  ",
+        "warn": "WARN",
+        "error": "FAIL",
+        "off": "off ",
+        "unknown": "?   ",
+        "checking": "... ",
+    }
+    group = ""
+    for x in r["connections"]:
+        if x["group"] != group:
+            group = x["group"]
+            print(f"\n{group}")
+        users = f"  (used by {', '.join(x['used_by'])})" if x["used_by"] else ""
+        print(f"  {mark.get(x['status'], x['status'])} {x['name']:<22} {x['detail'][:90]}{users}")
+    c = r["counts"]
+    print(
+        f"\n{c['ok']} ok, {c['warn']} need attention, {c['error']} failing; checked {r['checked'] or 'never'}"
+    )
+
+
+def _graph_client():
+    from app.graph import GraphClient
+    from app.workspace import Workspace
+
+    ws = Workspace(home())
+    return GraphClient(ws, ws.settings().graph)
+
+
+def cmd_graph_login(a: argparse.Namespace) -> None:
+    client = _graph_client()
+    if not client.src.client_id:
+        raise CliError(
+            "set sources.graph.client_id in bench.toml first (an Entra app registration, public client)"
+        )
+    client.login()
+
+
+def cmd_graph_poll(a: argparse.Namespace) -> None:
+    for line in _graph_client().poll():
+        print(line)
+
+
+# Parser ---------------------------------------------------------------------------
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="bench", description="Talk to your agents, hand them work, answer their questions."
+    )
+    p.add_argument(
+        "--json", action="store_true", help="print raw JSON where a command lists things"
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("init", help="create a workspace (default $BENCH_HOME or ~/Bench)")
+    s.add_argument("path", nargs="?")
+    s.add_argument("--force", action="store_true", help="overwrite files that exist")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("setup", help="first run: pick a provider, test it, add a project agent")
+    s.set_defaults(fn=cmd_setup)
+
+    s = sub.add_parser("doctor", help="check providers, tools and sources (no server needed)")
+    s.add_argument("--smoke", action="store_true", help="also send one test prompt per provider")
+    s.set_defaults(fn=cmd_doctor)
+
+    s = sub.add_parser("serve", help="run the Bench server and the agents, under the supervisor")
+    s.add_argument("--port")
+    s.add_argument(
+        "--direct", action="store_true", help="no supervisor: no crash restarts, no upgrades"
+    )
+    s.add_argument("--no-open", action="store_true", help="do not open the browser")
+    s.set_defaults(fn=cmd_serve)
+
+    s = sub.add_parser("open", help="open Bench in the browser (the pages need this key)")
+    s.add_argument("--print", action="store_true", help="only print the address")
+    s.set_defaults(fn=cmd_open)
+
+    s = sub.add_parser("say", help="send a message to the lead (or --agent)")
+    s.add_argument("text", nargs="+")
+    s.add_argument("--agent", help="an agent; a project is an agent too (--agent acme)")
+    s.add_argument("--file", action="append", help="attach a file (repeat for more)")
+    s.add_argument("--wait", action="store_true", help="print the reply when it comes")
+    s.add_argument("--timeout", type=float, default=600)
+    s.set_defaults(fn=cmd_say)
+
+    s = sub.add_parser("chat", help="an interactive chat with the lead (or --agent)")
+    s.add_argument("--agent")
+    s.add_argument("--timeout", type=float, default=900)
+    s.set_defaults(fn=cmd_chat)
+
+    s = sub.add_parser("notify", help="(agents) post a short update to the user's chat")
+    s.add_argument("text", nargs="+")
+    s.set_defaults(fn=cmd_notify)
+
+    task = sub.add_parser("task", help="tasks for dedicated agents").add_subparsers(
+        dest="task_cmd", required=True
+    )
+    s = task.add_parser("new", help="hand a task to an agent")
+    who = s.add_mutually_exclusive_group()
+    who.add_argument("--agent", help="an agent by name (default: a new worker, a coding agent)")
+    who.add_argument("--person", help="a person, e.g. 'Ana': you pass it on and mark it done")
+    s.add_argument("--title")
+    s.add_argument("--batch", help="tasks with the same batch report back once, together")
+    s.add_argument("--file", action="append", help="attach a file (repeat for more)")
+    s.add_argument("brief", nargs="+", help="what to do and what done looks like ('-' reads stdin)")
+    s.set_defaults(fn=cmd_task_new)
+    s = task.add_parser("done", help="mark a person's task done; the result goes back")
+    s.add_argument("id", type=int)
+    s.add_argument("result", nargs="*", help="what came back ('-' reads stdin)")
+    s.add_argument("--failed", action="store_true", help="it could not be done")
+    s.set_defaults(fn=cmd_task_done)
+    s = task.add_parser("ls", help="list tasks")
+    s.add_argument("--status", default="open", help="open, queued, running, waiting, done, failed")
+    s.add_argument("--agent")
+    s.add_argument("--all", action="store_true")
+    s.set_defaults(fn=cmd_task_ls)
+    s = task.add_parser("show", help="show a task, its thread and result")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_task_show)
+    s = task.add_parser("cancel", help="cancel a task and stop its run")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_task_cancel)
+    s = task.add_parser("retry", help="run a failed, cancelled or stuck task again")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_task_retry)
+    s = task.add_parser("say", help="add a note to a task; it wakes its agent")
+    s.add_argument("id", type=int)
+    s.add_argument("text", nargs="+")
+    s.set_defaults(fn=cmd_task_say)
+
+    s = sub.add_parser("ask", help="(agents) ask the user a question, then end the run")
+    s.add_argument("question", nargs="+")
+    s.add_argument("--option", action="append", help="a choice; repeat for more")
+    s.set_defaults(fn=cmd_ask)
+
+    s = sub.add_parser("approvals", help="questions that wait for you")
+    s.set_defaults(fn=cmd_approvals)
+    s = sub.add_parser("answer", help="answer a question")
+    s.add_argument("id", type=int)
+    s.add_argument("answer", nargs="+")
+    s.set_defaults(fn=cmd_answer)
+
+    secret = sub.add_parser("secret", help="keys and tokens for the agents' tools").add_subparsers(
+        dest="secret_cmd", required=True
+    )
+    s = secret.add_parser("set", help="save a secret (the value from a prompt or stdin)")
+    s.add_argument("name")
+    s.add_argument("--agent", action="append", help="only for this agent (repeat for more)")
+    s.set_defaults(fn=cmd_secret)
+    s = secret.add_parser("ls", help="list the names (never the values)")
+    s.set_defaults(fn=cmd_secret)
+    s = secret.add_parser("rm", help="remove a secret")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_secret)
+
+    timer = sub.add_parser("timer", help="schedules and follow-ups").add_subparsers(
+        dest="timer_cmd", required=True
+    )
+    s = timer.add_parser("add", help="add a schedule (--cron) or a follow-up (--when)")
+    s.add_argument("prompt", nargs="+")
+    s.add_argument("--agent", help="default: the calling agent, or the lead")
+    s.add_argument("--cron", help="'30 8 * * 1-5' (local time) or @daily, @weekdays")
+    s.add_argument("--when", help="'in 2h', 'tomorrow 9:00', '2026-12-08 09:00'")
+    s.set_defaults(fn=cmd_timer_add)
+    s = timer.add_parser("ls", help="list timers")
+    s.set_defaults(fn=cmd_timer_ls)
+    s = timer.add_parser("rm", help="delete a timer")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_timer_rm)
+
+    s = sub.add_parser("event", help="add an event to an agent's inbox (scripts, Power Automate)")
+    s.add_argument("body", nargs="+", help="'-' reads stdin")
+    s.add_argument("--agent")
+    s.add_argument("--kind", default="note")
+    s.add_argument(
+        "--source",
+        default="webhook",
+        help="webhook, mail, teams: outside sources are marked untrusted",
+    )
+    s.add_argument("--dedupe", help="a unique key; a second event with it is ignored")
+    s.set_defaults(fn=cmd_event)
+
+    s = sub.add_parser("fanout", help="hand many parallel tasks out as one batch")
+    s.add_argument("--agent", help="a,b,c: each brief once for each agent (default: new workers)")
+    s.add_argument("--title", help="the title of each task (default: the brief's first line)")
+    s.add_argument("--batch")
+    s.add_argument(
+        "briefs", nargs="+", help="one brief per argument, or '-' for one per line on stdin"
+    )
+    s.set_defaults(fn=cmd_fanout)
+
+    s = sub.add_parser(
+        "upgrade", help="run another commit of Bench's own source (checked, with rollback)"
+    )
+    s.add_argument("ref", help="a branch, tag or commit in [self] source")
+    s.set_defaults(fn=cmd_upgrade)
+    s = sub.add_parser("rollback", help="run the previous release again")
+    s.set_defaults(fn=cmd_rollback)
+    s = sub.add_parser("releases", help="the running release and recent upgrades")
+    s.set_defaults(fn=cmd_releases)
+
+    s = sub.add_parser(
+        "connections", help="providers, MCP servers, tools and sources, with their status"
+    )
+    s.add_argument("--refresh", action="store_true", help="check everything again now")
+    s.set_defaults(fn=cmd_connections)
+
+    action = sub.add_parser("action", help="action items (yours, from meetings)").add_subparsers(
+        dest="action_cmd", required=True
+    )
+    s = action.add_parser("add", help="add an action item ('-' reads stdin)")
+    s.add_argument("text", nargs="+")
+    s.add_argument("--owner", help="who does it (default: me, the user)")
+    s.add_argument("--due", help="'tomorrow 9:00', 'in 2h', '2026-12-08 09:00'")
+    s.add_argument("--agent", help="the project agent it belongs to (default: the caller's)")
+    s.add_argument("--source", help="where it comes from, e.g. 'meeting: acme standup'")
+    s.set_defaults(fn=cmd_action_add)
+    s = action.add_parser("done", help="mark an action item done")
+    s.add_argument("id", type=int)
+    s.set_defaults(fn=cmd_action_done)
+    s = sub.add_parser("actions", help="your open action items")
+    s.add_argument("--all", action="store_true", help="everyone's, not only yours")
+    s.set_defaults(fn=cmd_actions)
+    s = sub.add_parser("decide", help="record a decision in a project's decisions.md")
+    s.add_argument("--agent", help="the project agent (default: the caller's project)")
+    s.add_argument("--by", help="who decided")
+    s.add_argument("text", nargs="+")
+    s.set_defaults(fn=cmd_decide)
+    s = sub.add_parser("risk", help="record a risk in a project's risks.md")
+    s.add_argument("--agent", help="the project agent (default: the caller's project)")
+    s.add_argument("--impact", choices=["high", "medium", "low"])
+    s.add_argument("--owner")
+    s.add_argument("text", nargs="+")
+    s.set_defaults(fn=cmd_risk)
+
+    s = sub.add_parser("watch", help="a live line per question and result; answer y/n/d")
+    s.add_argument("--every", type=float, default=3.0, help="seconds between checks")
+    s.add_argument("--bell", action="store_true", help="ring the terminal bell on news")
+    s.set_defaults(fn=cmd_watch)
+
+    s = sub.add_parser("clean", help="remove worktrees and merged branches of finished tasks")
+    s.add_argument("--dry-run", action="store_true", help="only list what would go")
+    s.add_argument("--agent", help="only this project agent's repos")
+    s.set_defaults(fn=cmd_clean)
+
+    s = sub.add_parser("status", help="counts, agents, running runs")
+    s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("log", help="the log of a run (or --task: its latest run)")
+    s.add_argument("id", type=int, nargs="?")
+    s.add_argument("--task", type=int)
+    s.add_argument("-f", "--follow", action="store_true", help="keep printing while it runs")
+    s.set_defaults(fn=cmd_log)
+
+    graph = sub.add_parser("graph", help="Microsoft Graph source").add_subparsers(
+        dest="graph_cmd", required=True
+    )
+    s = graph.add_parser("login", help="sign in with the device code flow")
+    s.set_defaults(fn=cmd_graph_login)
+    s = graph.add_parser("poll", help="fetch new transcripts, chats and mail into drop/ once")
+    s.set_defaults(fn=cmd_graph_poll)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        args.fn(args)
+    except CliError as e:
+        print(f"bench: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

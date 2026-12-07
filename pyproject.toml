@@ -1,0 +1,60 @@
+[project]
+name = "bench"
+version = "0.1.0"
+description = "A work desk for agents: talk to one lead, it hands work to dedicated agents on Copilot CLI, Cursor, Grok or Claude Code."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "linkify-it-py>=2.2.0",
+    "litewriter>=0.3.3,<0.4",
+    "markdown-it-py>=4.3.0",
+    "pygments>=2.21.0",
+    "stario>=5.9.0,<6",
+]
+
+[project.scripts]
+bench = "app.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[dependency-groups]
+dev = [
+    "pyrefly>=1.5.2",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+    "watchfiles>=1.3.0",
+]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+src = ["app", "tests"]
+# AGENTS.md: ruff formats Python blocks in Markdown, and sync keeps the guide as shipped.
+extend-exclude = ["AGENTS.md", ".agents", ".claude", ".cursor", "tests/_pagecheck.py", "tests/_lint.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+# E501: ruff format owns the line length. B905: zip() needs no strict= in a web app.
+ignore = ["E501", "B905"]
+# F841: `just check` removes an unused local, as it removes an unused import.
+extend-safe-fixes = ["F841"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+
+[tool.pyrefly]
+python-version = "3.14"
+project-includes = ["app", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--tb=short"

@@ -1,0 +1,703 @@
+"""The JSON API under /api: the `bench` CLI, the agents, and your scripts use it.
+
+Every call sends `Authorization: Bearer <token>` (the token is in `.bench/token`). An agent run
+also sends `X-Bench-Agent` and `X-Bench-Task` from its environment, so Bench knows who
+delegates and who asks. A browser page on another site cannot read the token, so it cannot
+call the API.
+"""
+
+import hmac
+from dataclasses import asdict, dataclass
+from datetime import datetime
+from typing import Any, cast
+
+from litewriter import LiteWriter, Tx
+from stario import App, Context, Handler, Writer
+from stario.json import loads
+
+from app import data, repos, urls
+from app.connectors import Connections
+from app.data import CHAT, task_thread
+from app.engine import Engine
+from app.schedule import ScheduleError, iso, next_time, parse_when
+from app.text import fence_pastes
+from app.workspace import WORKER, Settings, Workspace, WorkspaceError
+
+
+class BadRequest(Exception):
+    """The request is wrong; the text says why. It answers 400 (or the status given)."""
+
+    def __init__(self, text: str, status: int = 400) -> None:
+        super().__init__(text)
+        self.status = status
+
+
+def reply(w: Writer, payload: dict[str, Any], status: int = 200) -> None:
+    """JSON out: rows are dataclasses turned into dicts, which JsonValue cannot type."""
+    w.json(cast(Any, payload), status)
+
+
+def require_token(ws: Workspace):
+    def middleware(inner: Handler) -> Handler:
+        async def handler(c: Context, w: Writer) -> None:
+            sent = c.req.headers.get("authorization", "").removeprefix("Bearer ").strip()
+            if not sent or not hmac.compare_digest(sent, ws.token()):
+                reply(w, {"error": "missing or wrong token (see .bench/token)"}, 401)
+                return
+            await inner(c, w)
+
+        return handler
+
+    return middleware
+
+
+async def _body(c: Context) -> dict[str, Any]:
+    raw = await c.req.body()
+    if not raw:
+        return {}
+    try:
+        value = loads(raw)
+    except ValueError as e:
+        raise BadRequest("the body is not JSON") from e
+    if not isinstance(value, dict):
+        raise BadRequest("the body must be a JSON object")
+    return cast(dict[str, Any], value)
+
+
+def _text(body: dict[str, Any], key: str, required: bool = True, limit: int = 100_000) -> str:
+    value = body.get(key, "")
+    if not isinstance(value, str):
+        raise BadRequest(f"{key} must be a string")
+    value = value.strip()
+    if required and not value:
+        raise BadRequest(f"{key} is required")
+    if len(value) > limit:
+        raise BadRequest(f"{key} is longer than {limit} characters")
+    return value
+
+
+def _caller(c: Context) -> tuple[str, int | None]:
+    """The agent that calls (or 'you') and the task it works on."""
+    agent = c.req.headers.get("x-bench-agent", "").strip() or "you"
+    raw = c.req.headers.get("x-bench-task", "").strip()
+    return agent, int(raw) if raw.isdecimal() else None
+
+
+def _id(c: Context) -> int:
+    raw = c.match.params["id"]
+    if not raw.isdecimal():
+        raise BadRequest("not an id", 404)
+    return int(raw)
+
+
+@dataclass(frozen=True, slots=True)
+class Api:
+    ws: Workspace
+    db: LiteWriter
+    engine: Engine
+    supervised: bool = False
+    connections: Connections | None = None
+
+    def register(self, app: App) -> None:
+        guard = [require_token(self.ws)]
+        for route, fn in (
+            (urls.API_STATUS, self.status),
+            (urls.API_SAY, self.say),
+            (urls.API_NOTIFY, self.notify),
+            (urls.API_MESSAGES, self.messages),
+            (urls.API_TASKS, self.tasks),
+            (urls.API_TASK_NEW, self.task_new),
+            (urls.API_TASK, self.task),
+            (urls.API_TASK_CANCEL, self.task_cancel),
+            (urls.API_TASK_RETRY, self.task_retry),
+            (urls.API_CLEAN, self.clean),
+            (urls.API_WATCH, self.watch),
+            (urls.API_TASK_DIFF, self.task_diff),
+            (urls.API_ACTIONS, self.actions),
+            (urls.API_ACTION_NEW, self.action_new),
+            (urls.API_ACTION_DONE, self.action_done),
+            (urls.API_PROJECT_NOTE, self.project_note),
+            (urls.API_TASK_MESSAGE, self.task_message),
+            (urls.API_TASK_DONE, self.task_done),
+            (urls.API_ASK, self.ask),
+            (urls.API_APPROVALS, self.approvals),
+            (urls.API_ANSWER, self.answer),
+            (urls.API_TIMERS, self.timers),
+            (urls.API_TIMER_NEW, self.timer_new),
+            (urls.API_TIMER_DELETE, self.timer_delete),
+            (urls.API_EVENT_NEW, self.event_new),
+            (urls.API_RUN_LOG, self.run_log),
+            (urls.API_HEALTH, self.health),
+            (urls.API_UPGRADE, self.upgrade),
+            (urls.API_ROLLBACK, self.rollback),
+            (urls.API_UPGRADES, self.upgrades),
+            (urls.API_CONNECTIONS, self.connections_list),
+            (urls.API_CONNECTIONS_REFRESH, self.connections_refresh),
+            (urls.API_CONNECTION_TEST, self.connection_test),
+        ):
+            app.add(route, self._wrap(fn), middleware=guard)
+
+    def _wrap(self, fn: Any) -> Handler:
+        async def handler(c: Context, w: Writer) -> None:
+            try:
+                await fn(c, w)
+            except BadRequest as e:
+                reply(w, {"error": str(e)}, e.status)
+            except WorkspaceError as e:
+                reply(w, {"error": str(e)}, 503)
+
+        return handler
+
+    # Status -----------------------------------------------------------------
+
+    async def status(self, c: Context, w: Writer) -> None:
+        settings = self.ws.settings()
+        running = data.running_runs(self.db)
+        reply(
+            w,
+            {
+                "home": str(self.ws.home),
+                "lead": settings.lead,
+                "counts": asdict(data.counts(self.db)),
+                "running": [asdict(r) for r in running],
+                "agents": {
+                    a.name: {
+                        "provider": a.provider,
+                        "description": a.description,
+                        "busy": any(r.agent == a.name for r in running),
+                        "running": sum(1 for r in running if r.agent == a.name),
+                    }
+                    for a in settings.agents.values()
+                },
+                "projects": sorted(settings.projects),
+            },
+        )
+
+    # Chat -------------------------------------------------------------------
+
+    async def say(self, c: Context, w: Writer) -> None:
+        body = await _body(c)
+        text = _text(body, "text")
+        settings = self.ws.settings()
+        agent = _text(body, "agent", required=False) or settings.lead
+        if agent not in settings.agents or settings.agents[agent].worker:
+            raise BadRequest(f"no agent {agent!r} to talk to")
+        event_id = await self.db.write(data.say, agent, fence_pastes(text), settings.lead, "you")
+        self.engine.wake()
+        thread = data.chat_thread(agent, settings.lead)
+        reply(w, {"event": event_id, "agent": agent, "thread": thread}, 201)
+
+    async def notify(self, c: Context, w: Writer) -> None:
+        """An agent posts a short update to the chat while it keeps working."""
+        body = await _body(c)
+        text = _text(body, "text", limit=4000)
+        agent, task_id = _caller(c)
+        prefix = f"#{task_id} " if task_id else ""
+        thread = c.req.headers.get("x-bench-thread", "").strip()
+        if not data.is_talk(thread):  # a task: the update shows where the task started too
+            thread = data.task_home(data.get_task(self.db, task_id) if task_id else None)
+        await self.db.write(data.add_message, thread, "agent", f"{prefix}{text}", agent)
+        if task_id:
+            await self.db.write(data.add_message, task_thread(task_id), "agent", text, agent)
+        self.engine.wake()
+        reply(w, {"ok": True}, 201)
+
+    async def messages(self, c: Context, w: Writer) -> None:
+        thread = c.req.query.get("thread", CHAT)
+        after_raw = c.req.query.get("after", "0")
+        after = int(after_raw) if after_raw.isdecimal() else 0
+        rows = data.list_messages(self.db, thread, limit=100, after=after)
+        reply(w, {"messages": [asdict(m) for m in rows]})
+
+    # Tasks ------------------------------------------------------------------
+
+    async def tasks(self, c: Context, w: Writer) -> None:
+        q = c.req.query
+        rows = data.list_tasks(self.db, q.get("status", "open"), q.get("agent", ""))
+        reply(w, {"tasks": [asdict(t) for t in rows]})
+
+    async def task_new(self, c: Context, w: Writer) -> None:
+        body = await _body(c)
+        settings = self.ws.settings()
+        # Three kinds of help: an agent by name, a new worker (no name: a fresh coding agent
+        # for this one task), or a person (`person`: Bench never contacts them; you pass it on).
+        person = " ".join(_text(body, "person", required=False, limit=80).split())
+        agent = f"@{person}" if person else _text(body, "agent", required=False) or WORKER
+        brief = _text(body, "brief")
+        title = _text(body, "title", required=False, limit=200) or brief.splitlines()[0][:80]
+        batch = _text(body, "batch", required=False, limit=80)
+        if not person and agent not in settings.agents:
+            raise BadRequest(f"no agent {agent!r}; agents: {', '.join(settings.agents)}")
+        caller, parent_id = _caller(c)
+        if caller == "you":
+            brief = fence_pastes(brief)
+        if caller == agent and agent != WORKER:
+            raise BadRequest("an agent cannot hand a task to itself")
+        if caller != "you" and caller not in settings.agents:
+            raise BadRequest(f"unknown caller {caller!r}")
+        if parent_id is not None:
+            parent = data.get_task(self.db, parent_id)
+            if parent is None:
+                raise BadRequest(f"no task #{parent_id}")
+            if data.task_depth(self.db, parent_id) + 2 > settings.max_depth:
+                raise BadRequest(f"delegation is limited to {settings.max_depth} levels", 409)
+        else:
+            parent = None
+        # A project is an agent: a task for a project agent works for its project; a task
+        # a project agent (or one of its subtasks) hands out works for that project too.
+        project = (
+            settings.project_of(agent)
+            or (parent.project if parent is not None else "")
+            or settings.project_of(caller)
+        )
+        if data.count_children(self.db, parent_id, caller) >= settings.max_fanout:
+            raise BadRequest(
+                f"{caller} already has {settings.max_fanout} open subtasks (max_fanout): "
+                "wait for results before you hand out more",
+                409,
+            )
+        if data.count_open_tasks(self.db) >= settings.max_open_tasks:
+            raise BadRequest(f"{settings.max_open_tasks} tasks are open (max_open_tasks)", 409)
+        # A task handed out in a chat or in your log reports back there.
+        origin = c.req.headers.get("x-bench-thread", "").strip()
+        origin = origin if parent_id is None and data.is_talk(origin) else ""
+        task_id = await self.db.write(
+            data.add_task,
+            agent,
+            title,
+            brief,
+            project,
+            parent_id,
+            caller,
+            batch,
+            origin,
+            bool(origin),
+        )
+        if person:
+            note = (
+                f"hands #{task_id} to {person}: {title}. Pass it on, then write what came "
+                "back on its card."
+                if caller != "you"
+                else f"#{task_id} is for {person}: {title}. Pass it on, then write what came "
+                "back on its card."
+            )
+            await self.db.write(
+                data.add_message,
+                data.task_home(data.get_task(self.db, task_id)),
+                "system",
+                note,
+                caller if caller != "you" else "",
+            )
+            if self.engine.notifier is not None:
+                await self.engine.notifier.send("question", f"For {person}", title)
+        self.engine.wake()
+        reply(w, {"task": task_id, "thread": task_thread(task_id)}, 201)
+
+    async def task(self, c: Context, w: Writer) -> None:
+        task = data.get_task(self.db, _id(c))
+        if task is None:
+            raise BadRequest("no such task", 404)
+        thread = task_thread(task.id)
+        reply(
+            w,
+            {
+                "task": asdict(task),
+                "messages": [asdict(m) for m in data.list_messages(self.db, thread)],
+                "approvals": [asdict(a) for a in data.list_approvals(self.db, "pending", thread)],
+                "runs": [asdict(r) for r in data.list_runs(self.db, thread, limit=10)],
+                "progress": self.ws.read(f"tasks/{task.id}.md"),
+                "children": [asdict(k) for k in data.children(self.db, task.id)],
+            },
+        )
+
+    async def task_cancel(self, c: Context, w: Writer) -> None:
+        ids = await self.engine.cancel(_id(c))
+        if not ids:
+            raise BadRequest("no open task with that id", 404)
+        reply(w, {"ok": True, "cancelled": ids})
+
+    async def task_retry(self, c: Context, w: Writer) -> None:
+        task_id = _id(c)
+        if not await self.db.write(data.retry_task, task_id):
+            raise BadRequest("that task is running or waiting, or does not exist", 409)
+        self.engine.wake()
+        reply(w, {"ok": True, "task": task_id})
+
+    async def clean(self, c: Context, w: Writer) -> None:
+        body = await _body(c)
+        done = await self.engine.clean(bool(body.get("dry_run")), _text(body, "agent", False))
+        reply(w, {"done": done, "dry_run": bool(body.get("dry_run"))})
+
+    async def watch(self, c: Context, w: Writer) -> None:
+        """For `bench watch`: questions that wait (with what they would change) and tasks that
+        finished after `since` (a task's updated stamp)."""
+        since = c.req.query.get("since", "")
+        approvals = data.list_approvals(self.db, "pending")
+        tasks = data.tasks_by_id(self.db, [a.task_id for a in approvals if a.task_id])
+        proofs = {tid: await self.engine.proof(t) for tid, t in tasks.items()}
+        finished = data.finished_since(self.db, since or "9999")
+        done_proofs = {t.id: await self.engine.proof(t) for t in finished}
+        now = self.db.value("SELECT datetime('now')")
+        reply(
+            w,
+            {
+                "now": now,
+                "approvals": [
+                    {
+                        **asdict(a),
+                        "proof": proofs[a.task_id].line()
+                        if a.task_id in proofs and not proofs[a.task_id].empty
+                        else "",
+                    }
+                    for a in approvals
+                ],
+                "finished": [
+                    {
+                        "id": t.id,
+                        "title": t.title,
+                        "agent": t.agent,
+                        "project": t.project,
+                        "status": t.status,
+                        "first": next((x for x in t.result.splitlines() if x.strip()), "")[:200],
+                        "proof": "" if done_proofs[t.id].empty else done_proofs[t.id].line(),
+                        "cost": data.task_cost(self.db, t.id),
+                    }
+                    for t in finished
+                ],
+            },
+        )
+
+    async def task_diff(self, c: Context, w: Writer) -> None:
+        task = data.get_task(self.db, _id(c))
+        if task is None:
+            raise BadRequest("no such task", 404)
+        reply(w, {"diff": await self.engine.diff(task)})
+
+    # Action items, decisions, risks ---------------------------------------------------
+
+    async def actions(self, c: Context, w: Writer) -> None:
+        rows = data.my_actions(self.db, everyone=c.req.query.get("all", "") == "1")
+        reply(w, {"actions": [asdict(a) for a in rows]})
+
+    async def action_new(self, c: Context, w: Writer) -> None:
+        """An action item: the scribe adds yours from a meeting; you add one from the CLI."""
+        body = await _body(c)
+        settings = self.ws.settings()
+        text = _text(body, "text", limit=500)
+        caller, task_id = _caller(c)
+        project = self._project_for(settings, c, _text(body, "agent", required=False))
+        due_raw = _text(body, "due", required=False)
+        due = None
+        if due_raw:
+            try:
+                due = iso(parse_when(due_raw, datetime.now()))
+            except ScheduleError as e:
+                raise BadRequest(str(e)) from e
+        source = _text(body, "source", required=False, limit=200) or (
+            f"task #{task_id}" if task_id else ("" if caller == "you" else caller)
+        )
+        link = urls.TASK.href(task_id) if task_id else ""
+        owner = _text(body, "owner", required=False, limit=80) or "me"
+        action_id = await self.db.write(data.add_action, text, owner, due, project, source, link)
+        reply(w, {"action": action_id, "due": due}, 201)
+
+    async def action_done(self, c: Context, w: Writer) -> None:
+        if not await self.db.write(data.set_action, _id(c), "done"):
+            raise BadRequest("no such action", 404)
+        reply(w, {"ok": True})
+
+    def _project_for(self, settings: Settings, c: Context, agent: str = "") -> str:
+        """The project a call is about: the project agent it names, else the caller's task's
+        project, else the caller's own (a project agent)."""
+        if agent:
+            if agent not in settings.projects:
+                owners = ", ".join(settings.projects) or "none yet"
+                raise BadRequest(f"{agent!r} is not a project agent; project agents: {owners}")
+            return agent
+        caller, task_id = _caller(c)
+        task = data.get_task(self.db, task_id) if task_id else None
+        return (task.project if task else "") or settings.project_of(caller)
+
+    async def project_note(self, c: Context, w: Writer) -> None:
+        """Append a decision or a risk to a project's decisions.md or risks.md (newest first)."""
+        settings = self.ws.settings()
+        body = await _body(c)
+        slug = self._project_for(settings, c, _text(body, "agent", required=False))
+        if not slug:
+            raise BadRequest("name the project agent (--agent acme)")
+        kind = _text(body, "kind")
+        if kind not in ("decision", "risk"):
+            raise BadRequest("kind is decision or risk")
+        text = _text(body, "text", limit=1000).replace("\n", " ")
+        caller, _ = _caller(c)
+        extra = " · ".join(
+            x
+            for x in (
+                _text(body, "impact", required=False, limit=20),
+                _text(body, "owner", required=False, limit=80),
+            )
+            if x
+        )
+        line = f"- {datetime.now():%Y-%m-%d} {text}" + (f" ({extra})" if extra else "")
+        line += f" — {caller}" if caller != "you" else ""
+        self.ws.ensure_project(slug, settings.projects[slug].name)
+        path = (
+            self.ws.home
+            / "projects"
+            / slug
+            / ("decisions.md" if kind == "decision" else "risks.md")
+        )
+        self.ws.prepend_line(path, line)
+        reply(w, {"ok": True, "file": str(path)}, 201)
+
+    async def task_message(self, c: Context, w: Writer) -> None:
+        """You add a note to a task: it wakes the agent in the same session."""
+        task_id = _id(c)
+        text = fence_pastes(_text(await _body(c), "text"))
+        task = data.get_task(self.db, task_id)
+        if task is None:
+            raise BadRequest(f"no task #{task_id}", 404)
+        if task.status == "cancelled":
+            raise BadRequest(f"task #{task_id} is cancelled: `bench task retry {task_id}`", 409)
+
+        await self.db.write(data.note_task, task, text)
+        self.engine.wake()
+        reply(w, {"ok": True}, 201)
+
+    async def task_done(self, c: Context, w: Writer) -> None:
+        """A person's task is finished (or could not be done): its result goes back to whoever
+        asked, as if an agent had finished it."""
+        task = data.get_task(self.db, _id(c))
+        if task is None or not data.is_person(task.agent):
+            raise BadRequest("only a task for a person is marked done by hand", 404)
+        body = await _body(c)
+        caller, _ = _caller(c)
+        ok = not body.get("failed")
+        if not await self.engine.finish_by_hand(
+            task.id, ok, _text(body, "result", required=False), caller
+        ):
+            raise BadRequest(f"task #{task.id} is not open", 409)
+        reply(w, {"ok": True})
+
+    # Approvals --------------------------------------------------------------
+
+    async def ask(self, c: Context, w: Writer) -> None:
+        body = await _body(c)
+        question = _text(body, "question", limit=4000)
+        raw_options = body.get("options", [])
+        if not isinstance(raw_options, list) or not all(isinstance(o, str) for o in raw_options):
+            raise BadRequest("options must be a list of strings")
+        options = [o.strip() for o in cast(list[str], raw_options) if o.strip()][:6]
+        agent, task_id = _caller(c)
+        if agent == "you":
+            raise BadRequest("only an agent run asks questions (X-Bench-Agent is missing)")
+        thread = (
+            task_thread(task_id) if task_id else c.req.headers.get("x-bench-thread", "") or CHAT
+        )
+        thread = thread if data.is_talk(thread) or task_id else CHAT
+        approval_id = await self.db.write(data.add_approval, agent, thread, question, options)
+        self.engine.wake()
+        if self.engine.notifier is not None:
+            await self.engine.notifier.send("question", f"{agent} asks", question)
+        reply(
+            w,
+            {
+                "approval": approval_id,
+                "note": "End your run now. The answer comes back as an event.",
+            },
+            201,
+        )
+
+    async def approvals(self, c: Context, w: Writer) -> None:
+        rows = data.list_approvals(self.db, c.req.query.get("status", "pending"))
+        reply(w, {"approvals": [asdict(a) for a in rows]})
+
+    async def answer(self, c: Context, w: Writer) -> None:
+        text = _text(await _body(c), "answer", limit=4000)
+        approval = await self.db.write(data.answer_approval, _id(c), text)
+        if approval is None:
+            raise BadRequest("no pending question with that id", 404)
+        self.engine.after_answer(approval.id)
+        self.engine.wake()
+        reply(w, {"ok": True})
+
+    # Timers -----------------------------------------------------------------
+
+    async def timers(self, c: Context, w: Writer) -> None:
+        reply(w, {"timers": [asdict(t) for t in data.list_timers(self.db)]})
+
+    async def timer_new(self, c: Context, w: Writer) -> None:
+        body = await _body(c)
+        settings = self.ws.settings()
+        prompt = _text(body, "prompt")
+        caller, _ = _caller(c)
+        agent = _text(body, "agent", required=False) or (
+            caller if caller != "you" else settings.lead
+        )
+        if agent not in settings.agents:
+            raise BadRequest(f"no agent {agent!r}")
+        project = settings.project_of(agent)
+        cron = _text(body, "cron", required=False)
+        when = _text(body, "when", required=False)
+        if bool(cron) == bool(when):
+            raise BadRequest("give either cron (a schedule) or when (a follow-up)")
+        now = datetime.now()
+        try:
+            due = next_time(cron, now) if cron else parse_when(when, now)
+        except ScheduleError as e:
+            raise BadRequest(str(e)) from e
+        timer_id = await self.db.write(data.add_timer, agent, prompt, cron, iso(due), project)
+        self.engine.wake()
+        reply(w, {"timer": timer_id, "next_due": iso(due)}, 201)
+
+    async def timer_delete(self, c: Context, w: Writer) -> None:
+        if not await self.db.write(data.delete_timer, _id(c)):
+            raise BadRequest("no such timer", 404)
+        self.engine.wake()
+        reply(w, {"ok": True})
+
+    # Events from outside ------------------------------------------------------
+
+    async def event_new(self, c: Context, w: Writer) -> None:
+        """A script, Power Automate, or a webhook adds an event to an agent's inbox."""
+        body = await _body(c)
+        settings = self.ws.settings()
+        agent = _text(body, "agent", required=False) or settings.lead
+        if agent not in settings.agents or settings.agents[agent].worker:
+            raise BadRequest(f"no agent {agent!r}")
+        kind = _text(body, "kind", required=False, limit=40) or "note"
+        source = _text(body, "source", required=False, limit=40) or "webhook"
+        dedupe = _text(body, "dedupe", required=False, limit=200) or None
+        text = _text(body, "body")
+        thread = data.chat_thread(agent, settings.lead)  # the agent answers in its own chat
+        event_id = await self.db.write(data.add_event, agent, thread, kind, text, source, dedupe)
+        self.engine.wake()
+        reply(w, {"event": event_id, "duplicate": event_id is None}, 201 if event_id else 200)
+
+    async def run_log(self, c: Context, w: Writer) -> None:
+        run_id = _id(c)
+        run = data.get_run(self.db, run_id)
+        if run is None:
+            raise BadRequest("no such run", 404)
+        reply(w, {"run": asdict(run), "log": self.engine.log_lines(run_id)})
+
+    # Bench itself: health, upgrades, rollback ------------------------------------------
+
+    async def health(self, c: Context, w: Writer) -> None:
+        reply(
+            w,
+            {
+                "ok": True,
+                "release": self.engine.release,
+                "supervised": self.supervised,
+                "running": len(data.running_runs(self.db)),
+                "draining": self.engine.draining(),
+            },
+        )
+
+    async def upgrade(self, c: Context, w: Writer) -> None:
+        """Ask the supervisor to run another commit of Bench's own source."""
+        ref = _text(await _body(c), "ref", limit=200)
+        settings = self.ws.settings()
+        source = settings.self_.source
+        if source is None:
+            raise BadRequest("self-upgrade is off: set [self] source in bench.toml")
+        if not self.supervised:
+            raise BadRequest("Bench runs without the supervisor: start it with `bench serve`", 409)
+        try:
+            sha = await repos.resolve(source, ref)
+            base = self.engine.release if self.engine.release != "installed" else "HEAD"
+            stat = await repos.git(source, "diff", "--shortstat", f"{base}..{sha}", check=False)
+            log = await repos.git(source, "log", "--oneline", "-8", f"{base}..{sha}", check=False)
+        except repos.GitError as e:
+            raise BadRequest(f"unknown ref {ref!r} in {source}: {e}") from e
+        caller, task_id = _caller(c)
+        if (
+            task_id is not None
+            and data.failed_upgrades(self.db, task_id) >= settings.self_.max_attempts
+        ):
+            raise BadRequest(
+                f"this task failed {settings.self_.max_attempts} upgrades: ask the user with `bench ask`",
+                409,
+            )
+        needs_yes = caller != "you" and settings.self_.approve
+
+        def write(tx: Tx) -> tuple[int, int | None]:
+            approval_id = None
+            if needs_yes:
+                thread = task_thread(task_id) if task_id else CHAT
+                question = f"Upgrade Bench to {sha[:8]} ({ref})? {stat or 'no file changes'}\n\n{log}".strip()
+                approval_id = data.add_approval(tx, caller, thread, question, ["yes", "no"])
+            upgrade_id = data.add_upgrade(
+                tx, task_id, caller, ref, "approval" if needs_yes else "requested", approval_id
+            )
+            data.set_upgrade(tx, upgrade_id, "approval" if needs_yes else "requested", sha)
+            return upgrade_id, approval_id
+
+        upgrade_id, approval_id = await self.db.write(write)
+        if not needs_yes:
+            self.engine.request_upgrade(upgrade_id, ref, sha)
+        self.engine.wake()
+        note = (
+            "The user must approve it first."
+            if needs_yes
+            else "The supervisor builds and checks it now."
+        )
+        reply(
+            w,
+            {
+                "upgrade": upgrade_id,
+                "sha": sha,
+                "approval": approval_id,
+                "note": f"{note} End your run; the result comes back as an event.",
+            },
+            201,
+        )
+
+    async def rollback(self, c: Context, w: Writer) -> None:
+        if not self.supervised:
+            raise BadRequest("Bench runs without the supervisor: start it with `bench serve`", 409)
+        self.engine.request_rollback()
+        reply(w, {"ok": True, "note": "The supervisor starts the previous release."}, 202)
+
+    async def upgrades(self, c: Context, w: Writer) -> None:
+        reply(
+            w,
+            {
+                "release": self.engine.release,
+                "upgrades": [asdict(u) for u in data.list_upgrades(self.db)],
+            },
+        )
+
+    # Connections ---------------------------------------------------------------------
+
+    async def connections_list(self, c: Context, w: Writer) -> None:
+        conns = self.connections
+        if conns is None:
+            raise BadRequest("connections are off", 503)
+        reply(
+            w,
+            {
+                "checked": conns.last,
+                "refreshing": conns.refreshing,
+                "counts": conns.counts(),
+                "connections": [
+                    {k: v for k, v in asdict(x).items() if k != "spec"} for x in conns.ordered()
+                ],
+            },
+        )
+
+    async def connections_refresh(self, c: Context, w: Writer) -> None:
+        if self.connections is None:
+            raise BadRequest("connections are off", 503)
+        await self.connections.refresh()
+        await self.connections_list(c, w)
+
+    async def connection_test(self, c: Context, w: Writer) -> None:
+        if self.connections is None:
+            raise BadRequest("connections are off", 503)
+        key = _text(await _body(c), "key", limit=300)
+        found = await self.connections.test(key)
+        if found is None:
+            raise BadRequest("no such connection", 404)
+        reply(w, {k: v for k, v in asdict(found).items() if k != "spec"})

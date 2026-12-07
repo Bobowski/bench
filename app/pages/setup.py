@@ -1,0 +1,853 @@
+"""Settings: connections, agents (a project is an agent), Bench itself, and the CLI. Read
+from bench.toml."""
+
+import asyncio
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from litewriter import LiteWriter
+from stario import App, Context, Relay, Writer, classes, h
+from stario.datastar import SSE, at, data, literal, read_signals
+from stario.json import dumps
+from stario.markup import HtmlElement
+
+from app import configure, vault
+from app import data as db_
+from app.avatars import EYES, HATS, PALETTE, STATES, Avatars, draw
+from app.connectors import Connection, Connections
+from app.data import BOARD_CHANGES, Upgrade
+from app.engine import Engine
+from app.layout import Chrome, badge, head, icon, when
+from app.pages.start import Step, render_start, start_steps
+from app.urls import (
+    ADDON_ADD,
+    AGENT_ADD,
+    AVATAR,
+    CHAT,
+    CONNECTION_TEST,
+    CONNECTIONS_LIVE,
+    CONNECTIONS_REFRESH,
+    MEMORY,
+    NOTIFY_TEST,
+    PROVIDER_PATH,
+    ROLLBACK,
+    RUNS,
+    SAY_HELLO,
+    SECRET_DELETE,
+    SECRET_PUT,
+    SETUP,
+    SETUP_LIVE,
+    TASK,
+)
+from app.workspace import WORKER, Agent, Settings, Workspace, WorkspaceError
+
+TABS = (
+    ("start", "Start"),
+    ("connections", "Connections"),
+    ("secrets", "Secrets"),
+    ("agents", "Agents"),
+    ("bench", "Bench"),
+    ("cli", "CLI"),
+)
+REPO_MODE = {"worktree": "own branch", "lock": "one at a time", "shared": "shared"}
+
+
+@dataclass(frozen=True, slots=True)
+class SetupPage:
+    ws: Workspace
+    db: LiteWriter
+    engine: Engine
+    supervised: bool
+    connections: Connections
+    relay: Relay[str]
+    chrome: Chrome
+
+    def register(self, app: App) -> None:
+        app.add(SETUP, self.show)
+        app.add(SETUP_LIVE, self.live)
+        app.add(ROLLBACK, self.rollback)
+        app.add(CONNECTIONS_LIVE, self.connections_live)
+        app.add(CONNECTIONS_REFRESH, self.refresh)
+        app.add(CONNECTION_TEST, self.test)
+        app.add(AVATAR, self.avatar)
+        app.add(AGENT_ADD, self.agent_add)
+        app.add(ADDON_ADD, self.addon_add)
+        app.add(PROVIDER_PATH, self.provider_path)
+        app.add(SECRET_PUT, self.secret_put)
+        app.add(SECRET_DELETE, self.secret_delete)
+        app.add(NOTIFY_TEST, self.notify_test)
+        app.add(SAY_HELLO, self.say_hello)
+
+    # Forms ---------------------------------------------------------------------------
+
+    async def _change(self, w: Writer, fn, *args, ok: str, back: str) -> None:
+        try:
+            await asyncio.to_thread(fn, self.ws, *args)
+        except WorkspaceError as e:
+            SSE(w).patch_signals({"_toast": str(e)})
+            return
+        c_ = self.connections
+        asyncio.get_running_loop().create_task(c_.refresh())
+        SSE(w).patch_signals({"_toast": ok})
+        SSE(w).navigate(SETUP.href(query={"tab": back}))
+
+    async def agent_add(self, c: Context, w: Writer) -> None:
+        s = await read_signals(c.req)
+        name = str(s.get("a_name", ""))
+        await self._change(
+            w,
+            configure.add_agent,
+            name,
+            str(s.get("a_desc", "")),
+            str(s.get("a_provider", "")),
+            str(s.get("a_shell", "")).replace(",", " ").split(),
+            bool(s.get("a_write", True)),
+            str(s.get("a_role", "")),
+            bool(s.get("a_folder", True)),
+            [x.strip() for x in str(s.get("a_repos", "")).splitlines() if x.strip()],
+            str(s.get("a_title", "")),
+            ok=f"Agent {name} added: talk to it in Chat.",
+            back="agents",
+        )
+
+    async def addon_add(self, c: Context, w: Writer) -> None:
+        name = c.match.params["name"]
+        try:
+            settings = self.ws.settings()
+            provider = settings.agents[settings.lead].provider
+            added = await asyncio.to_thread(configure.add_addon, self.ws, name, provider)
+        except WorkspaceError as e:
+            SSE(w).patch_signals({"_toast": str(e)})
+            return
+        SSE(w).patch_signals({"_toast": f"Added {', '.join(added) or 'nothing new'}."})
+        SSE(w).navigate(SETUP.href(query={"tab": "agents"}))
+
+    async def provider_path(self, c: Context, w: Writer) -> None:
+        name = c.match.params["name"]
+        command = str((await read_signals(c.req)).get(f"path_{name}", ""))
+        await self._change(
+            w,
+            configure.set_provider_command,
+            name,
+            command,
+            ok="Saved. Checking it now…",
+            back="connections",
+        )
+
+    async def secret_put(self, c: Context, w: Writer) -> None:
+        s = await read_signals(c.req)
+        name = str(s.get("s_name", "")).strip().upper()
+        agents = tuple(str(s.get("s_agents", "")).replace(",", " ").split())
+        await self._change(
+            w,
+            vault.put,
+            name,
+            str(s.get("s_value", "")),
+            agents,
+            ok=f"{name} saved. The next runs get it.",
+            back="secrets",
+        )
+
+    async def secret_delete(self, c: Context, w: Writer) -> None:
+        name = c.match.params["name"]
+        await self._change(w, vault.remove, name, ok=f"{name} removed.", back="secrets")
+
+    async def notify_test(self, c: Context, w: Writer) -> None:
+        if self.engine.notifier is None:
+            SSE(w).patch_signals({"_toast": "Notifications are off while the engine is off."})
+            return
+        await self.engine.notifier.send("done", "Bench", "Notifications work.")
+        SSE(w).patch_signals({"_toast": "Sent. Look at the top right of your screen."})
+
+    async def say_hello(self, c: Context, w: Writer) -> None:
+        settings = self.ws.settings()
+        await self.db.write(
+            db_.say,
+            settings.lead,
+            "Hello! In three lines: what can you do for me, and what should I set up first?",
+            settings.lead,
+        )
+        self.engine.wake()
+        SSE(w).navigate(CHAT.href())
+
+    @property
+    def avatars(self) -> Avatars:
+        assert self.chrome.avatars is not None
+        return self.chrome.avatars
+
+    async def avatar(self, c: Context, w: Writer) -> None:
+        """Set one part (hat, colour, eyes) of an agent's avatar or reset it; repaint its card."""
+        name = c.match.params["name"]
+        try:
+            agent = self.ws.settings().agents.get(name)
+        except WorkspaceError:
+            agent = None
+        if agent is None:
+            SSE(w).patch_signals({"_toast": "No such agent."})
+            return
+        s = await read_signals(c.req)
+        action = str(s.get("action", ""))
+        if action == "reset":
+            await asyncio.to_thread(self.avatars.reset, name)
+        elif action == "set":
+            await asyncio.to_thread(
+                self.avatars.set_part, name, str(s.get("part", "")), str(s.get("value", ""))
+            )
+        SSE(w).patch_elements(render_agent_card(agent, self.avatars, open_editor=True))
+
+    def conn_view(self) -> HtmlElement:
+        c = self.connections
+        return render_connections(c.ordered(), c.refreshing, c.last)
+
+    def releases(self) -> HtmlElement:
+        try:
+            source = self.ws.settings().self_.source
+        except WorkspaceError:
+            source = None
+        return render_releases(
+            self.engine.release, self.supervised, source, db_.list_upgrades(self.db)
+        )
+
+    def checklist(self, settings: Settings | None) -> list[Step]:
+        return start_steps(self.ws, self.db, self.connections, settings)
+
+    async def show(self, c: Context, w: Writer) -> None:
+        try:
+            first = self.ws.settings()
+        except WorkspaceError:
+            first = None
+        steps = self.checklist(first)
+        default = "start" if any(not x.done and x.needed for x in steps) else "connections"
+        tab = c.req.query.get("tab", default)
+        tab = tab if tab in dict(TABS) else default
+        try:
+            settings, error = self.ws.settings(), ""
+        except WorkspaceError as e:
+            settings, error = None, str(e)
+        if tab == "start":
+            body: HtmlElement | None = render_start(steps, settings)
+        elif tab == "connections":
+            body = self.conn_view()
+        elif tab == "secrets":
+            body = render_secrets(vault.load(self.ws))
+        elif tab == "bench":
+            body = self.releases()
+        elif tab == "cli":
+            body = render_cli(str(self.ws.toml))
+        elif settings is None:
+            body = h.P({"class": "alert-box"}, icon("alert"), error)
+        elif tab == "agents":
+            body = h.Div(
+                render_agents(settings, self.avatars),
+                render_workers(settings),
+                render_add_agent(settings),
+                render_addons(settings),
+            )
+        else:
+            body = h.P({"class": "empty-line"}, "No such tab.")
+        w.html(
+            self.chrome.shell(
+                "settings",
+                "Settings",
+                head(
+                    "Settings",
+                    "",
+                    h.A({"class": "btn ghost", "href": RUNS.href()}, icon("activity"), "Activity"),
+                ),
+                h.Div({"class": "alert-box"}, icon("alert"), error)
+                if error and tab != "agents"
+                else None,
+                h.Nav(
+                    {"class": "tabs", "aria-label": "Settings"},
+                    *[
+                        h.A(
+                            classes({"active": k == tab}),
+                            {"href": SETUP.href(query={"tab": k})},
+                            label,
+                        )
+                        for k, label in TABS
+                    ],
+                ),
+                body,
+            )
+        )
+
+    async def connections_live(self, c: Context, w: Writer) -> None:
+        sse = SSE(w)
+        async with self.relay.subscribe("connections", latest=True) as news:
+            sse.patch_elements(self.conn_view())
+            async for _ in c.alive(news):
+                sse.patch_elements(self.conn_view())
+
+    async def refresh(self, c: Context, w: Writer) -> None:
+        c.app.create_task(self.connections.refresh())
+        SSE(w).patch_signals({"_toast": "Checking…"})
+
+    async def test(self, c: Context, w: Writer) -> None:
+        key = str((await read_signals(c.req)).get("conn", ""))
+        if key not in self.connections.items:
+            SSE(w).patch_signals({"_toast": "Not found."})
+            return
+        c.app.create_task(self.connections.test(key))
+        SSE(w).patch_signals({"_toast": "Testing…"})
+
+    async def live(self, c: Context, w: Writer) -> None:
+        sse = SSE(w)
+        async with self.db.watch(BOARD_CHANGES) as changes:
+            async for _ in c.alive(changes):
+                sse.patch_elements(self.releases())
+
+    async def rollback(self, c: Context, w: Writer) -> None:
+        if not self.supervised:
+            SSE(w).patch_signals({"_toast": "Supervisor is off: start with `bench serve`."})
+            return
+        self.engine.request_rollback()
+        SSE(w).patch_signals({"_toast": "Rolling back…"})
+
+
+# Connections ---------------------------------------------------------------------------
+
+GROUP_NOTES = {
+    "Providers": "Agent apps that do the work",
+    "MCP servers": "Extra tools for agents",
+    "Tools": "Command-line tools with a sign-in",
+    "Sources": "Where work comes from",
+}
+
+
+def render_connections(items: list[Connection], refreshing: bool, last: str) -> HtmlElement:
+    groups: dict[str, list[Connection]] = {}
+    for item in items:
+        groups.setdefault(item.group, []).append(item)
+    matters = [i for i in items if i.used_by or i.group == "Sources" or i.key == "tool:dictation"]
+    bad = sum(1 for i in matters if i.status == "error")
+    warn = sum(1 for i in matters if i.status == "warn")
+    ok = sum(1 for i in items if i.status == "ok")
+    return h.Section(
+        {"id": "connections"},
+        data.init(at.get(CONNECTIONS_LIVE.href())),
+        data.signals({"conn": ""}, if_missing=True),
+        h.Div(
+            {"class": "section-head"},
+            h.Div(
+                {"class": "chips"},
+                badge("conn-checking") if refreshing else None,
+                h.Span({"class": "badge s-ok"}, f"✓ {ok}") if last else badge("conn-unknown"),
+                h.Span({"class": "badge s-warn"}, f"! {warn}") if warn else None,
+                h.Span({"class": "badge s-bad"}, f"✕ {bad}") if bad else None,
+                h.Span(
+                    {"class": "muted small"},
+                    f"checked {when(last, local=True)}" if last else "not checked yet",
+                ),
+            ),
+            h.Button(
+                {"class": "btn ghost"},
+                data.on("click", at.post(CONNECTIONS_REFRESH.href())),
+                icon("refresh"),
+                "Check now",
+            ),
+        ),
+        *[
+            h.Div(
+                {"class": "conn-group"},
+                h.H2(group, h.Span({"class": "muted small"}, GROUP_NOTES.get(group, ""))),
+                h.Ul({"class": "conn-rows"}, *[render_conn(c) for c in rows]),
+            )
+            for group, rows in groups.items()
+        ],
+        None if items else h.P({"class": "empty-line"}, "The first check runs at start."),
+    )
+
+
+def _path_form(c: Connection) -> HtmlElement:
+    key = f"path_{c.provider}"
+    return h.Details(
+        {"class": "popover"},
+        data.preserve_attr("open"),
+        h.Summary({"class": "btn small ghost"}, icon("note"), "Set path"),
+        h.Form(
+            {"class": "card-form"},
+            data.signals({key: ""}, if_missing=True),
+            data.on("submit", at.post(PROVIDER_PATH.href(c.provider)), prevent=True),
+            h.Label(
+                f"The full path of the {c.transport or c.provider} CLI",
+                h.Input({"placeholder": "~/.copilot-bin/bin/copilot"}, data.bind(key)),
+            ),
+            h.Button({"type": "submit", "class": "btn primary"}, "Save and check"),
+        ),
+    )
+
+
+def render_conn(c: Connection) -> HtmlElement:
+    tags = [x for x in (c.provider, c.transport) if x and x != c.name]
+    testable = (c.group == "MCP servers" and c.spec and not c.spec.get("builtin")) or (
+        c.group == "Providers" and c.provider and c.status != "checking"
+    )
+    return h.Li(
+        {"class": "conn-row"},
+        badge(f"conn-{c.status}"),
+        h.Div(
+            h.Strong(c.name),
+            *[h.Span({"class": "tag"}, t) for t in tags],
+            h.P({"class": "muted small"}, c.detail),
+            h.P({"class": "used"}, icon("tasks"), ", ".join(c.used_by)) if c.used_by else None,
+        ),
+        h.Div(
+            {"class": "row-actions"},
+            _path_form(c)
+            if c.group == "Providers" and c.provider and c.status == "error"
+            else None,
+            h.Button(
+                {"class": "btn ghost"},
+                data.on("click", "$conn = " + dumps(c.key), at.post(CONNECTION_TEST.href())),
+                icon("play"),
+                "Test",
+            )
+            if testable
+            else None,
+        ),
+    )
+
+
+# Agents and projects --------------------------------------------------------------------
+
+
+EYE_NAMES = {"capsule": "Capsule", "pupil": "Pupils"}
+
+
+def render_agents(s: Settings, avatars: Avatars) -> HtmlElement:
+    """The agents, the lead first: the same order as in Chat."""
+    agents = sorted(
+        (a for a in s.agents.values() if not a.worker), key=lambda a: (not a.lead, a.name)
+    )
+    return h.Div(
+        {"class": "agent-grid"},
+        data.on("mousemove", "app.eyes.follow(evt)", window=True, throttle="40ms"),
+        *[render_agent_card(a, avatars) for a in agents],
+    )
+
+
+def render_workers(s: Settings) -> HtmlElement:
+    """Workers are not agents you keep: each is a fresh coding agent for one task."""
+    w = s.agents.get(WORKER)
+    if w is None or not w.worker:
+        return h.Div()
+    return h.P(
+        {"class": "muted small workers-line"},
+        icon("tasks"),
+        f"Any agent can also start new workers: a fresh coding agent for one task, in its own "
+        f"branch ({w.provider}{' · ' + w.model if w.model else ''}, up to {w.parallel} at "
+        "once; [worker] in bench.toml). And it can hand a task to a person: you pass it on.",
+    )
+
+
+def render_project_line(a: Agent) -> HtmlElement | None:
+    """An agent with its own folder: its name for the work, its repos and its brief."""
+    p = a.project
+    if p is None:
+        return None
+    return h.P(
+        {"class": "project-line small"},
+        icon("folder"),
+        h.Strong(p.name),
+        *[h.Span({"class": "repo"}, "✓ " if r.is_dir() else "✕ ", h.Code(r.name)) for r in p.repos],
+        h.Span({"class": "muted"}, ", ".join(f"{k}: {v}" for k, v in p.fields.items() if v)),
+        h.A({"href": MEMORY.href(query={"path": f"{p.folder_name}/PROJECT.md"})}, "Brief"),
+    )
+
+
+def _pick(post: str, part: str, value: str, on: bool, label: str, mark: HtmlElement) -> HtmlElement:
+    return h.Button(
+        {
+            "class": "pick on" if on else "pick",
+            "aria-label": label,
+            "title": label,
+            "aria-pressed": "true" if on else "false",
+        },
+        data.on(
+            "click", at.post(post, payload=literal({"action": "set", "part": part, "value": value}))
+        ),
+        mark,
+    )
+
+
+def render_agent_card(a: Agent, avatars: Avatars, open_editor: bool = False) -> HtmlElement:
+    look = avatars.look(a.name)
+    custom = look != avatars.default(a.name)
+    post = AVATAR.href(a.name)
+    return h.Article(
+        {"id": f"agent-{a.name}", "class": "agent-card"},
+        h.Div(
+            {"class": "agent-top"},
+            h.Div(
+                {"class": "agent-hero"}, avatars.draw(a.name, "idle", 92, label=True, track=True)
+            ),
+            h.Div(
+                h.H3(
+                    a.name,
+                    h.Span({"class": "tag"}, "you talk to it") if a.lead else None,
+                ),
+                h.P({"class": "muted small"}, a.description or "—"),
+                render_project_line(a),
+                h.Div(
+                    {"class": "chips"},
+                    h.Span({"class": "chip"}, a.provider + (f" · {a.model}" if a.model else "")),
+                    h.Span({"class": "chip", "title": "Tasks at the same time"}, f"×{a.parallel}"),
+                    h.Span({"class": "chip"}, REPO_MODE.get(a.repo, a.repo)),
+                    h.Span({"class": "chip"}, "✓ edits" if a.write else "read only"),
+                ),
+            ),
+        ),
+        h.Div(
+            {"class": "state-strip", "aria-label": "How it looks in each state"},
+            *[
+                h.Span({"class": "state-cell"}, avatars.draw(a.name, st, 34), h.Span(st))
+                for st in STATES
+            ],
+        ),
+        h.Details(
+            {"class": "look-editor", "open": open_editor},
+            h.Summary(icon("dice"), "Change hat and colour"),
+            h.P({"class": "picker-label"}, "Hat"),
+            h.Div(
+                {"class": "hat-grid"},
+                *[
+                    _pick(
+                        post,
+                        "hat",
+                        hat,
+                        hat == look.hat,
+                        label,
+                        draw(replace(look, hat=hat), "idle", 40),
+                    )
+                    for hat, label in HATS.items()
+                ],
+            ),
+            h.P({"class": "picker-label"}, "Eyes"),
+            h.Div(
+                {"class": "eye-row"},
+                *[
+                    _pick(
+                        post,
+                        "eyes",
+                        e,
+                        e == look.eyes,
+                        EYE_NAMES[e],
+                        draw(replace(look, eyes=e), "idle", 40),
+                    )
+                    for e in EYES
+                ],
+            ),
+            h.P({"class": "picker-label"}, "Colour"),
+            h.Div(
+                {"class": "swatches", "role": "group", "aria-label": "Colour"},
+                *[
+                    h.Button(
+                        {
+                            "class": "swatch on" if name == look.color else "swatch",
+                            "style": f"background: {hexv}",
+                            "aria-label": name,
+                            "title": name,
+                            "aria-pressed": "true" if name == look.color else "false",
+                        },
+                        data.on(
+                            "click",
+                            at.post(
+                                post,
+                                payload=literal({"action": "set", "part": "color", "value": name}),
+                            ),
+                        ),
+                    )
+                    for name, hexv in PALETTE.items()
+                ],
+            ),
+            h.Div(
+                {"class": "av-controls"},
+                h.Button(
+                    {"class": "btn ghost"},
+                    data.on("click", at.post(post, payload=literal({"action": "reset"}))),
+                    icon("refresh"),
+                    "Reset",
+                )
+                if custom
+                else None,
+                h.A(
+                    {
+                        "class": "btn ghost",
+                        "href": MEMORY.href(query={"path": f"agents/{a.name}.md"}),
+                    },
+                    icon("file"),
+                    "Role",
+                ),
+            ),
+        ),
+    )
+
+
+def render_add_agent(s: Settings) -> HtmlElement:
+    """One form for every agent. With its own folder it works like a Claude project: it keeps
+    up with one piece of work and hands the tasks out."""
+    return h.Details(
+        {"class": "add-box", "open": len(s.agents) <= 5},
+        data.preserve_attr("open"),
+        h.Summary({"class": "btn primary"}, icon("plus"), "Add an agent"),
+        h.Form(
+            {"class": "card-form"},
+            data.signals(
+                {
+                    "a_name": "",
+                    "a_title": "",
+                    "a_desc": "",
+                    "a_provider": s.agents[s.lead].provider,
+                    "a_repos": "",
+                    "a_folder": True,
+                    "a_shell": "ls cat grep git",
+                    "a_write": True,
+                    "a_role": "",
+                }
+            ),
+            data.on("submit", at.post(AGENT_ADD.href()), prevent=True),
+            h.Div(
+                {"class": "fields"},
+                h.Label(
+                    "Name",
+                    h.Input({"placeholder": "acme-bi", "required": True}, data.bind("a_name")),
+                ),
+                h.Label(
+                    "What it looks after",
+                    h.Input({"placeholder": "ACME analytics"}, data.bind("a_title")),
+                ),
+                h.Label(
+                    "Provider",
+                    h.Select(
+                        data.bind("a_provider"), *[h.Option({"value": p}, p) for p in s.providers]
+                    ),
+                ),
+            ),
+            h.Label(
+                "What it is responsible for (one line; optional)",
+                h.Input(
+                    {"placeholder": "The ACME migration: Databricks pipelines and the BI repo."},
+                    data.bind("a_desc"),
+                ),
+            ),
+            h.Label(
+                "Repos (one folder per line; optional)",
+                h.Textarea(
+                    {"rows": 2, "placeholder": "~/work/acme-analytics"}, data.bind("a_repos")
+                ),
+            ),
+            h.Label(
+                {"class": "check"},
+                h.Input({"type": "checkbox"}, data.bind("a_folder")),
+                "Its own folder: brief, decisions, risks, notes. It keeps up with this work and "
+                "hands the tasks out (to new workers, other agents or people).",
+            ),
+            h.Details(
+                h.Summary({"class": "muted small"}, "More: commands, edits, role"),
+                h.Label(
+                    "Commands it may run (besides bench)",
+                    h.Input({"placeholder": "ls cat grep git gh"}, data.bind("a_shell")),
+                ),
+                h.Label(
+                    {"class": "check"},
+                    h.Input({"type": "checkbox"}, data.bind("a_write")),
+                    "It may edit files",
+                ),
+                h.Label(
+                    "Its role (optional; becomes agents/<name>.md)",
+                    h.Textarea(
+                        {"rows": 4, "placeholder": "You review… You never push…"},
+                        data.bind("a_role"),
+                    ),
+                ),
+            ),
+            h.Button({"type": "submit", "class": "btn primary"}, "Add agent"),
+        ),
+    )
+
+
+def render_addons(s: Settings) -> HtmlElement:
+    rows = [a for a in configure.addons() if a.name not in s.agents]
+    if not rows:
+        return h.Div()
+    return h.Section(
+        {"class": "addons"},
+        h.H2("Add-ons"),
+        h.P(
+            {"class": "muted small"},
+            "Ready-made agents. Each uses the lead's provider; change it later in bench.toml.",
+        ),
+        h.Ul(
+            {"class": "rows"},
+            *[
+                h.Li(
+                    {"class": "addon-row"},
+                    h.Div(h.Strong(a.name), h.P({"class": "muted small"}, a.pitch)),
+                    h.Button(
+                        {"type": "button", "class": "btn small"},
+                        data.on("click", at.post(ADDON_ADD.href(a.name))),
+                        icon("plus"),
+                        "Add",
+                    ),
+                )
+                for a in rows
+            ],
+        ),
+    )
+
+
+# Bench itself ---------------------------------------------------------------------------
+
+
+def render_releases(
+    release: str, supervised: bool, source: Path | None, upgrades: list[Upgrade]
+) -> HtmlElement:
+    version = release[:8] if len(release) == 40 else release
+    return h.Section(
+        {"id": "releases"},
+        data.init(at.get(SETUP_LIVE.href())),
+        h.Div(
+            {"class": "section-head"},
+            h.Div(
+                {"class": "chips"},
+                h.Span({"class": "chip"}, "Version ", h.Code(version)),
+                h.Span(
+                    {"class": "badge s-ok" if supervised else "badge s-muted"},
+                    "✓ Supervisor" if supervised else "○ Supervisor off",
+                ),
+                h.Span(
+                    {"class": "badge s-ok" if source else "badge s-muted"},
+                    "✓ Self-update" if source else "○ Self-update off",
+                ),
+            ),
+            h.Button(
+                {"class": "btn ghost"},
+                data.on("click", at.post(ROLLBACK.href())),
+                icon("back"),
+                "Roll back",
+            )
+            if supervised
+            else None,
+        ),
+        h.P(
+            {"class": "muted small"},
+            "Turn on: run ",
+            h.Code("bench serve"),
+            " and set ",
+            h.Code("[self] source"),
+            " in bench.toml.",
+        )
+        if not (supervised and source)
+        else None,
+        h.H2("Updates"),
+        h.Div(
+            {"class": "table-box"},
+            h.Table(
+                {"class": "table"},
+                h.Thead(h.Tr(*[h.Th(x) for x in ("", "Commit", "From", "By", "When", "Detail")])),
+                h.Tbody(
+                    *[
+                        h.Tr(
+                            h.Td(badge(f"up-{u.status}")),
+                            h.Td(h.Code(u.sha[:8])),
+                            h.Td(u.ref),
+                            h.Td(
+                                h.A({"href": TASK.href(u.task_id)}, f"#{u.task_id}")
+                                if u.task_id
+                                else u.requested_by
+                            ),
+                            h.Td({"class": "muted"}, when(u.updated)),
+                            h.Td(
+                                {"class": "muted clip"},
+                                u.detail.splitlines()[0][:140] if u.detail else "",
+                            ),
+                        )
+                        for u in upgrades
+                    ]
+                ),
+            ),
+        )
+        if upgrades
+        else h.P({"class": "empty-line"}, "No updates yet."),
+    )
+
+
+def render_secrets(items: list[vault.Secret]) -> HtmlElement:
+    """API keys and tokens for MCP servers and CLIs. Each run gets them as environment
+    variables; a value never shows again."""
+    return h.Section(
+        h.P(
+            {"class": "muted small"},
+            "Keys and tokens your agents' tools read from the environment: an MCP server's "
+            "API key, GH_TOKEN, DATABRICKS_TOKEN. They stay on this machine in .bench/, "
+            "only for you, and never go in a prompt.",
+        ),
+        h.Ul(
+            {"class": "conn-rows"},
+            *[
+                h.Li(
+                    {"class": "conn-row"},
+                    h.Code(x.name),
+                    h.Span(
+                        {"class": "muted small"},
+                        f"for {', '.join(x.agents)}" if x.agents else "for every agent",
+                        f" · set {x.updated}" if x.updated else "",
+                    ),
+                    h.Button(
+                        {"class": "btn small ghost", "aria-label": f"Remove {x.name}"},
+                        data.on("click", at.post(SECRET_DELETE.href(x.name))),
+                        "Remove",
+                    ),
+                )
+                for x in items
+            ],
+        )
+        if items
+        else h.P({"class": "empty-line"}, "No secrets yet."),
+        h.Form(
+            {"class": "card-form"},
+            data.signals({"s_name": "", "s_value": "", "s_agents": ""}),
+            data.on("submit", at.post(SECRET_PUT.href()), prevent=True),
+            h.Div(
+                {"class": "fields"},
+                h.Label(
+                    "Name",
+                    h.Input(
+                        {"placeholder": "GH_TOKEN", "required": True, "autocomplete": "off"},
+                        data.bind("s_name"),
+                    ),
+                ),
+                h.Label(
+                    "Value",
+                    h.Input(
+                        {"type": "password", "required": True, "autocomplete": "new-password"},
+                        data.bind("s_value"),
+                    ),
+                ),
+                h.Label(
+                    "Only for (optional)",
+                    h.Input({"placeholder": "github worker"}, data.bind("s_agents")),
+                ),
+            ),
+            h.Button({"type": "submit", "class": "btn primary"}, icon("plus"), "Save secret"),
+        ),
+    )
+
+
+def render_cli(toml: str) -> HtmlElement:
+    return h.Section(
+        h.P({"class": "muted small"}, "Config: ", h.Code(toml)),
+        h.Pre(
+            {"class": "log"},
+            'bench say "what is open on acme?"      talk to the lead\n'
+            "bench chat                             chat in the terminal\n"
+            'bench task new --agent github "…"      start a task\n'
+            'bench fanout --agent researcher "…" "…"  many tasks, one answer\n'
+            "bench task ls · bench task show 7      see tasks\n"
+            "bench approvals · bench answer 3 yes   answer questions\n"
+            'bench timer add --cron "30 8 * * 1-5" "…"   schedule\n'
+            "bench connections                      check connections\n"
+            "bench status                           overview",
+        ),
+    )

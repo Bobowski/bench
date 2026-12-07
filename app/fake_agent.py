@@ -1,0 +1,127 @@
+"""A stand-in agent CLI for tests and demos: `python -m app.fake_agent`, an ACP agent on stdin
+and stdout like `copilot --acp`.
+
+Lines in the prompt steer it:
+
+- `FAKE_REPLY: text` sets the answer; without it, it answers with the last line of the prompt.
+- `FAKE_SLEEP: 2` waits two seconds.
+- `FAKE_FAIL` stops with an error; `FAKE_LIMIT` says the plan's limit is reached.
+
+With `--at-limit` every prompt hits the plan's limit (a provider that is out of credits).
+- `FAKE_RUN: git push` asks to run a command and says in the answer if it was allowed.
+"""
+
+import sys
+import time
+import uuid
+from typing import Any, cast
+
+from stario.json import dumps, loads
+
+
+def send(msg: dict[str, Any]) -> None:
+    print(dumps({"jsonrpc": "2.0", **msg}), flush=True)
+
+
+def update(session: str, body: dict[str, Any]) -> None:
+    send({"method": "session/update", "params": {"sessionId": session, "update": body}})
+
+
+def say(session: str, text: str) -> None:
+    update(
+        session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+    )
+
+
+def ask(command: str, ids: list[int]) -> bool:
+    """Ask the client to run `command`; read its answer from stdin."""
+    ids[0] += 1
+    call = {"toolCallId": f"t{ids[0]}", "title": command, "kind": "execute"}
+    options = [
+        {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+        {"optionId": "no", "name": "Deny", "kind": "reject_once"},
+    ]
+    send(
+        {
+            "id": 1000 + ids[0],
+            "method": "session/request_permission",
+            "params": {"toolCall": {**call, "rawInput": {"command": command}}, "options": options},
+        }
+    )
+    for line in sys.stdin:
+        msg = cast(dict[str, Any], loads(line))
+        if msg.get("id") == 1000 + ids[0]:
+            outcome = msg.get("result", {}).get("outcome", {})
+            return outcome.get("optionId") == "yes"
+    return False
+
+
+def prompt(session: str, text: str, ids: list[int]) -> dict[str, Any]:
+    reply = ""
+    if "--at-limit" in sys.argv:
+        raise RuntimeError("You have reached your usage limit for this plan.")
+    for line in text.splitlines():
+        if line.startswith("FAKE_SLEEP:"):
+            time.sleep(float(line.split(":", 1)[1]))
+        elif line.startswith("FAKE_REPLY:"):
+            reply = line.split(":", 1)[1].strip()
+        elif line.strip() == "FAKE_FAIL":
+            raise RuntimeError("fake failure")
+        elif line.strip() == "FAKE_LIMIT" or "--at-limit" in sys.argv:
+            raise RuntimeError("You have reached your usage limit for this plan.")
+        elif line.startswith("FAKE_RUN:"):
+            command = line.split(":", 1)[1].strip()
+            say(session, f"I will run {command}.")
+            ok = ask(command, ids)
+            update(
+                session,
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": f"t{ids[0]}",
+                    "title": command,
+                    "kind": "execute",
+                    "status": "completed" if ok else "failed",
+                },
+            )
+            reply = reply or f"{'allowed' if ok else 'denied'}: {command}"
+    if not reply:
+        lines = [x.strip() for x in text.splitlines() if x.strip()]
+        reply = f"fake reply to: {lines[-1] if lines else ''}"
+    say(session, reply)
+    return {"stopReason": "end_turn", "usage": {"inputTokens": len(text) // 4, "outputTokens": 10}}
+
+
+def main() -> int:
+    session = ""
+    ids = [0]
+    for line in sys.stdin:
+        msg = cast(dict[str, Any], loads(line))
+        method, params = msg.get("method"), cast(dict[str, Any], msg.get("params") or {})
+        try:
+            if method == "initialize":
+                result: dict[str, Any] = {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"loadSession": True},
+                }
+            elif method == "session/new":
+                session = uuid.uuid4().hex
+                result = {"sessionId": session}
+            elif method == "session/load":
+                session = str(params["sessionId"])
+                say(session, "(an old message the client must not count)")
+                result = {}
+            elif method == "session/prompt":
+                text = "".join(str(p.get("text", "")) for p in params.get("prompt", []))
+                result = prompt(session, text, ids)
+            else:
+                send({"id": msg.get("id"), "error": {"code": -32601, "message": f"no {method}"}})
+                continue
+        except RuntimeError as e:
+            send({"id": msg.get("id"), "error": {"code": -32603, "message": str(e)}})
+            continue
+        send({"id": msg.get("id"), "result": result})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

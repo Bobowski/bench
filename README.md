@@ -1,0 +1,298 @@
+# Bench
+
+Bench is a local front end for the agents you already use. It runs on your machine. You talk to one agent, the lead; long-running agents look after your projects and hand the work out, task by task, to fresh workers, other agents or people. You see every task, every question and every run in one place.
+
+Bench calls no model API. It drives agent CLIs that are installed and signed in on your machine: GitHub Copilot CLI, the Cursor CLI, Grok Build (all three over the Agent Client Protocol), or Claude Code. Your own plans, models and policies stay in force. Mix them: each agent picks its provider, and a backup provider takes over when one is at its limit.
+
+- A web UI (Stario): your log (the home page), one chat per agent, tasks, questions that wait for you, schedules, memory files, and the live log of each run.
+- A CLI, `bench`, for you and for the agents: `bench say`, `bench task new`, `bench fanout`, `bench ask`, `bench timer add`, `bench upgrade`.
+- Agents that delegate to agents, many at once, each task in its own git worktree and branch.
+- A supervisor that lets Bench change its own code: checked releases, a drain, a health probe, and a rollback.
+- A folder of plain files for memory and roles, which you can read, edit, and keep in git.
+
+The design and the sources behind it are in [DESIGN.md](DESIGN.md).
+
+## What you plug in
+
+Bench needs three things from you, all in Settings:
+
+1. **Providers.** The agent CLIs you have (`bench setup` finds them and sends each a test prompt). Settings → Connections shows which ones work.
+2. **MCP servers.** The servers you set up in each CLI's own config (`~/.copilot/mcp-config.json`, `~/.cursor/mcp.json`, `~/.claude.json`). Bench lists them in Settings → Connections, tests them, and lets an agent use the ones on its `mcp` list.
+3. **Secrets.** The keys and tokens those tools read from the environment: `GH_TOKEN`, an MCP server's API key, `DATABRICKS_TOKEN`. Set them in Settings → Secrets or with `bench secret set NAME`. They stay in `.bench/secrets.json` (readable only by you), go to the agents you name (or all), and never go in a prompt or show again.
+
+The rest runs on your machine: the inbox, schedules, memory, the runs and their logs.
+
+## Install
+
+You need Python 3.14 and [uv](https://docs.astral.sh/uv/).
+
+```bash
+git clone <this repo> bench && cd bench
+uv tool install --editable .
+bench setup           # writes ~/Bench (or $BENCH_HOME), finds your agent CLI, tests it, adds a project
+bench serve           # starts Bench and opens it in your browser
+```
+
+`bench setup` finds the agent CLIs on your Mac (it tells GitHub Copilot CLI from AWS Copilot), sends one test prompt to check the sign-in, and writes a small `bench.toml`: a lead, a scribe, a GitHub agent and a researcher. Settings → Start in the web page shows what is left, each step with its fix. `bench doctor` checks everything without the server (`--smoke` also sends a test prompt).
+
+`bench serve` runs the supervisor, which runs the server: the agents, the scheduler, and the drop folder. Keep it open in a terminal tab. It binds to 127.0.0.1 only and opens the browser with a key: the pages need it (see Safety). `bench open` opens it again. `bench serve --direct` runs the server with no supervisor.
+
+### Behind a corporate proxy
+
+A proxy that inspects TLS breaks downloads that do not trust your company's root certificate:
+
+- uv (Python 3.14 and the packages): `export UV_NATIVE_TLS=1` makes uv use the Mac keychain.
+- Python tools: `export SSL_CERT_FILE=/path/to/company-root.pem` and `REQUESTS_CA_BUNDLE` to the same file.
+- Node-based CLIs (Copilot CLI, Claude Code): `export NODE_EXTRA_CA_CERTS=/path/to/company-root.pem`.
+- A proxy server: `export HTTPS_PROXY=http://proxy.company:8080` (and `NO_PROXY=127.0.0.1,localhost`, so the agents still reach Bench).
+
+Export the root certificate from Keychain Access (System Roots or your company's keychain) as a `.pem` file.
+
+## Providers
+
+Install at least one agent CLI and sign in. Then set it in `~/Bench/bench.toml`.
+
+### GitHub Copilot CLI
+
+```bash
+curl -fsSL https://gh.io/copilot-install | PREFIX="$HOME/.copilot-bin" bash
+~/.copilot-bin/bin/copilot          # sign in once, then /exit
+```
+
+```toml
+[providers.copilot]
+kind = "copilot"
+command = "~/.copilot-bin/bin/copilot"
+```
+
+Use the full path when `copilot` on your PATH is another tool (AWS Copilot is also called `copilot`). The GitHub MCP server is built in. MCP servers that you add to `~/.copilot/mcp-config.json` can be named in an agent's `mcp` list.
+
+### Cursor CLI and Grok Build
+
+```toml
+[providers.cursor]
+kind = "cursor"
+command = "cursor-agent"      # sign in once with `cursor-agent login`
+
+[providers.grok]
+kind = "grok"
+command = "grok"              # sign in once with `grok login`
+```
+
+### Claude Code
+
+```toml
+[providers.claude]
+kind = "claude"
+command = "claude"
+model = "sonnet"
+```
+
+### How Bench talks to them
+
+Copilot, Cursor and Grok speak the Agent Client Protocol (ACP): Bench starts `copilot --acp --stdio`, `cursor-agent acp` or `grok agent stdio` and talks JSON-RPC on stdin and stdout. One driver serves all three (`app/acp.py`). Claude Code runs in its own headless mode (`claude -p --output-format stream-json`), which has passed real runs.
+
+Over ACP the CLI asks before a tool call, and Bench answers from the agent's settings:
+
+- A command runs when every program in it is on the agent's `shell` list (`*` allows all). Bench also reads the commands inside `$(...)`, backticks, `bash -c` and `eval`. `git push` (unless `push = true`) and `git -c` are always refused, also inside `cd x && git push` or `env git push`.
+- A redirection into a file (`> out.txt`) needs `write = true`.
+- Reading is free. Editing needs `write = true`. An MCP tool needs its server on the `mcp` list.
+- Anything else is a card in "Needs you": Allow, Allow for this task, or Deny. The run waits for your answer, up to `ask_timeout` (15 min), then it is a no.
+
+Claude Code does not ask during a run, so for it the same lists go on its command line, and what is not on them is refused.
+
+### A backup provider
+
+`fallback = "claude"` on an agent (or in `[worker]`) runs its work on that provider when its own one is at its limit, out of service, not installed or not signed in. The result says which provider ran it. A failure in the work itself (a failing test, a wrong answer) does not switch providers.
+
+## Schedules and skills
+
+A repeating schedule keeps notes in `memory/timers/<id>.md`: each run reads what it saw last time and says only what is new. "Every 30 min, weekdays 09-18" is a preset.
+
+A skill's front matter may say `requires: databricks`: an agent sees the skill only when that program is on this laptop. An agent's `skills = ["pr-review"]` limits it to those skills (empty: all).
+
+## The workspace
+
+```text
+~/Bench/
+  bench.toml            providers, agents, projects, sources
+  BENCH.md              how Bench works; every run reads it
+  agents/<name>.md      the role of one agent
+  memory/instructions.md    your standing rules; every run reads it
+  memory/index.md       one line for each note; every run reads it
+  memory/notes/         facts and decisions, read when needed
+  memory/journal/       one line for each run, by day
+  projects/<slug>/      one engagement: PROJECT.md, decisions.md, risks.md, notes/, adr/,
+                        reports/, inbox/ (your attachments), out/ (charts, exports)
+  inbox/                attachments with no project
+  tasks/<id>.md         the progress file of a task
+  skills/<name>/SKILL.md    procedures: morning brief, meeting notes, PR review
+  drop/                 a file put here shows in your log; drop/<agent>/ goes to that agent
+  .bench/               database, run logs, token (keep out of git)
+```
+
+Add an agent in Settings → Agents (or `bench setup`): Bench writes `[agents.<name>]` and, for an agent with its own folder, `[agents.<name>.project]` in `bench.toml` (your comments stay), the agent's role in `agents/<name>.md`, and `projects/<name>/`. Fill in `PROJECT.md`. Other keys in the project table (`databricks_profile`, `fabric_workspace`) go to the agents as is. A head of engineering, Databricks and Fabric are add-ons in Settings → Agents.
+
+A task for a project runs in the first repo of that project. Bench reads `bench.toml` again when it changes, and you can edit it in Files (a change that does not pass the checks is not saved).
+
+The workspace can be a git repo: `git init ~/Bench` keeps a history of what the agents wrote. The template's `.gitignore` leaves out `.bench/` and `drop/`.
+
+## Use it
+
+In the browser, write to the lead. In a terminal:
+
+```bash
+bench say --wait "What is open on acme today?"
+bench chat
+bench say --agent acme "Why did the nightly job fail? Find the failing task and a fix."
+bench approvals
+bench answer 3 yes
+bench watch                     # one line per question and result; answer y/n/d
+bench timer add --cron "30 8 * * 1-5" "Prepare my morning brief"
+bench task retry 12
+bench log --task 12 -f          # follow the latest run of a task
+bench chat --agent github       # paste many lines between """ marks
+bench status
+```
+
+How a request flows:
+
+1. Your message is an event in the lead's inbox.
+2. The lead runs. It answers, or it runs `bench task new` for another agent.
+3. The task is an event in that agent's inbox. The agent runs in its own provider session and keeps `tasks/<id>.md` current.
+4. If the agent needs a decision, it runs `bench ask` and ends. The question shows in the UI under "Needs you". Your answer resumes the same session.
+5. The result goes back to whoever asked. The lead tells you what matters.
+
+## Agents that delegate to agents
+
+An agent is a role; each task is one instance of that role. Any agent can hand work to other agents, and those agents can hand work further, up to `max_depth` levels.
+
+- **A head of engineering.** The engineering-head add-on (or any agent with its own folder) plans, starts coding workers in parallel with `bench fanout --batch <name> "<part 1>" "<part 2>"`, merges their branches into its own, runs the checks, and hands out new workers for what fails, until nothing regresses.
+- **Scattered research.** The lead sends one question to each researcher in one batch. Bench wakes the lead once, when the last researcher reports, with all the answers in one event.
+- **Parallel instances.** Workers run up to `[worker] parallel` (4) at the same time; `parallel` on an agent does the same for its tasks. `max_parallel` caps all runs.
+- **A parent waits.** When a run ends while its subtasks are open, the task waits. A finished subtask, or a finished batch, wakes it in the same provider session. The task is done when a run ends with no open subtasks.
+- **Guards.** `max_fanout` caps the open subtasks for each agent, and `max_open_tasks` caps the open tasks in total.
+
+`bench task show <id>` and the task page list the subtasks with their state.
+
+## Repos: worktrees and locks
+
+Each agent's `repo` setting decides how its tasks use a project repo:
+
+- `worktree` (the default): each task gets `.bench/worktrees/<project>/<id>-<title>` on branch `bench/<id>-<title>`. A subtask's branch starts from its parent's branch, so the parent merges its subtasks' work. When the task ends, Bench removes a clean worktree, deletes a branch with no commits, and deletes subtask branches that the parent has merged. A branch with commits stays, and the result names it.
+- `lock`: the task works in the checkout itself and holds a lock on the repo until it ends. Other lock-mode tasks of that repo wait.
+- `shared`: the task works in the checkout with no lock. Use it for read-only agents such as researchers.
+
+`base` on a project sets where new worktrees start (default: the repo's HEAD). Agents never push or merge to main without `bench ask`.
+
+## Bench changes itself
+
+Bench can change its own code and run the new version, with a rollback when the new version fails.
+
+1. Put Bench's source in git, and set `[self] source` in `bench.toml`. Add the `bench-dev` agent (Settings → Agents → Add-ons): it owns Bench's source as its project, with `self = true`.
+2. Run `bench serve`. It starts a supervisor, and the supervisor runs the server from a release: a commit of the source, unpacked into `.bench/releases/<sha>` with its own virtualenv.
+3. Ask for a change: `bench task new --agent bench-dev "<what to change>"`. The agent works in a worktree that starts from the running release, runs the checks, commits, and runs `bench upgrade <branch>`.
+4. You approve the upgrade (`[self] approve = true`, the default). The supervisor then:
+   - builds the release (`git archive`, `uv sync --frozen`);
+   - runs `[self] checks` (lint, types, tests);
+   - drains: no new runs start, and the running runs finish (up to `drain_timeout`);
+   - stops the old server and starts the new one;
+   - probes `/api/health` for `start_timeout`, then watches the server for `probation`.
+5. A failure at any step keeps or restores the old release. The agent gets an event with the log (the failed check, or the server's traceback), fixes the cause, and tries again, up to `max_attempts`. After that it must ask you.
+
+You can also run `bench upgrade <ref>` yourself (no approval), `bench rollback`, and `bench releases`. The Setup page shows the running release, the upgrades, and a Roll back button. If a release crashes three times in five minutes, the supervisor goes back to the previous one by itself.
+
+The supervisor itself does not change at runtime. A change to `app/supervisor.py` takes effect at the next `bench serve`.
+
+## Agents like Claude projects
+
+There are only agents. An agent with its own folder works like a Claude project: a long-running agent that keeps up with one piece of work (a project, a product, an area of your life) and gets it done by handing it out, task by task.
+
+- **You talk to it.** Chat lists every agent, the lead first. Your chat with `acme` is about ACME, with its own agent session: one client's results never sit in another client's session. Its header links the brief, decisions, risks, tasks and branches.
+- **It understands and delegates.** That is its main job. It splits the work into tasks that stand alone and hands each one out:
+  - to a **new worker**: `bench task new "<brief>"` with no agent starts a fresh coding agent for that one task, in its own branch. It can start as many as the work needs; there is no "engineer" agent to keep.
+  - to an **agent** that is already there: `bench task new --agent github "<brief>"`.
+  - to a **person**: `bench task new --person "Ana" "<what we need>"`. Bench never contacts Ana. The task waits in "Needs you"; you pass it on, write what came back, and press Done (or `bench task done <id> "<what came back>"`). That goes back to the agent as the result.
+- **It iterates.** Each result wakes it. It checks the result, merges the branches it accepts, runs the checks, and hands out a new task for what is still wrong, until the work is complete with no regressions.
+- **It stops to ask.** After `max_retries` (3) failed subtasks of one task, the next failure waits in "Needs you": "Try again" sends it on (and allows three more), "Stop and report" tells the agent to stop.
+- **It remembers where it was.** Its chat starts a fresh provider session after `session_runs` runs. On the last run of a session it rewrites `projects/<name>/now.md` (an agent without a folder: `memory/now/<name>.md`) under fixed headings: goal, open asks, in progress, next, done, decisions, limits, exact names, not checked. The fresh session reads it first.
+- **Its work stays its work.** Every task it (or one of its subtasks) hands out works for the same piece of work: in its first repo, with its brief, decisions, risks and notes. Tasks → `?agent=acme` lists all of it. A run for ACME sees only ACME's files, and not the other agents that own other work.
+
+Its folder: `projects/<name>/PROJECT.md` (the brief), `decisions.md`, `risks.md`, `notes/`, `adr/`, `reports/`, `inbox/` (files you attach in its chat) and `out/` (charts and exports). Add one in Settings → Agents → Add an agent (keep "Its own folder" on), or with `bench setup`. Workers use the lead's provider; `[worker]` in `bench.toml` changes the provider, the model, and how many run at once.
+
+- "Hand to…" on a log card asks who (an agent or a new worker) and one line of what you want. New task also offers "a person…".
+- A file dropped into `drop/<agent>/` is a task for that agent. A GitHub notification is marked with the agent whose repo it is about.
+- `bench decide "Use DLT for ingest" --by Ana` and `bench risk "..." --impact high` add a line to the agent's files: a run writes to its own; from the terminal, name it with `--agent acme`. The scribe does it for meetings.
+- `bench fanout --agent acme,globex "..."` sends the same brief to several agents as one batch, whose result starts with a table.
+
+A `[projects.<name>]` table from an older Bench stops with a message: move it to `[agents.<name>.project]` and give the agent a description. Old project chats (`chat@acme`) move to your chat with `acme`.
+
+## Files in, answers out
+
+Every message box takes files: paste a screenshot, drop files on the box, or press the paperclip. Bench keeps each in the project's `inbox/` and gives the agent its path (the agent CLIs read images and documents themselves). The message shows images inline. From the CLI: `bench say --file trace.png "Why does this fail?"`, `bench task new --file design.md ...`.
+
+A pasted traceback, log or diff keeps its shape: Bench fences it as code. Line breaks stay line breaks.
+
+Answers can hold Markdown tables, ```mermaid diagrams (drawn in the page; Mermaid is served by Bench itself), code with colours and a Copy button, and images. A path to a workspace file in an answer becomes a link; a note links to its page in Files. Under a long answer: Copy (as Markdown), Save (into the project's `reports/`), Open (a page to read or print to PDF), and .docx (a Word document for people outside Bench). Files shows a project's notes and its attachments and charts; images, PDFs, Word documents and mails open as a preview.
+
+## Proof before you approve
+
+A question about a task with a branch shows what would go out: the commits, the lines changed, the files left uncommitted, and the test runs, with a link to the diff. The task page has "Checked by Bench": git's view next to the agent's words, in red when they disagree ("says it committed; Bench sees no commits"). A pull request the agent opened shows as a badge. The run page lists each tool the agent ran with its output and exit status, each edit as a diff, and the cost, tokens and turns (when the CLI reports them).
+
+Branches (from a project card) lists the worktrees and `bench/*` branches in your repos, with open in VS Code or Cursor, copy path, and remove. `bench clean` removes clean worktrees and merged or empty branches of finished tasks (`--dry-run` lists them first).
+
+## Never miss what needs you
+
+"Needs you" holds the questions and the failed tasks. A failed task has Retry (the same brief, a fresh session), Hand over (to another agent), Log, and a button to put it away. A queued task that nothing will start shows "Stuck? Retry". A question answered with a button or with typed text (which needs a second press) can be taken back for 10 seconds.
+
+Bench sends a desktop notification on a Mac (Notification Center) for a question, a failure, and a finished task you asked for (`[notify]` in `bench.toml`); the tab title and icon show the count. In a terminal next to your editor, `bench watch` prints one line per question and result; answer a question with y, n, d (the diff) or a typed answer.
+
+Search (the box in the top bar, or press /) finds words in your log, the chats, tasks and results, and the workspace files. The log has filters (notes, meetings, mail, Teams, GitHub, files, open only), day dividers, and Show older.
+
+My actions, at the top of the right column, are your action items: the scribe adds yours from meetings, "Remind me" on a card adds one with a time, and you can type one. At its time, a reminder lands in your log and on your desktop. `bench actions`, `bench action add "..." --due "tomorrow 9:00"`, `bench action done <id>`.
+
+## Log and chat
+
+**Log** is the home page. It holds your notes and what came in: meetings, mail, Teams chats, GitHub notifications, files. Each card has Open, Hand to…, and Done. A dropped meeting transcript, mail or chat export goes to the scribe at once, and its result shows on the card; any other file (a diagram, a document, code) waits on its card for you to say what you want. `@name` in a note hands it to that agent; `@all` hands it to every agent; with no name it stays a note.
+
+**Chat** has one conversation for each agent, the lead first. A task that starts in a chat or in the log shows there as a live card, and its result comes back there.
+
+**Dictation:** every message box has a microphone. You can also press ⌥Space while you type, and Esc cancels. Bench uses the Mac's own on-device speech engine, so the audio never leaves the laptop. On first use it builds a small helper from `app/native/hear.swift`, which needs the Xcode command line tools (`xcode-select --install`). On macOS 26 the helper uses SpeechAnalyzer; macOS downloads each language once (English is fast, Polish goes through the dictation model). Set `[dictation] languages = ["en-US", "pl-PL"]` to get an EN/PL switch. `engine = "browser"` uses the browser's speech service instead, which sends audio to Google or Apple.
+
+GitHub notifications need no setup: Bench reads them with `gh` every 5 minutes (`[sources.github]`). It does not mark them as read.
+
+## Teams, mail, and meetings
+
+There are three ways in. Pick the one that your tenant allows.
+
+1. **Drop folder (needs no approval).** In Teams, open the meeting's Recap, then Transcript, then Download (.docx or .vtt). Put the file in `~/Bench/drop/`. The scribe writes a meeting note with decisions and action items. A mail saved as `.eml` works the same way.
+2. **Microsoft Graph (needs an app registration).** Settings → Start has a request for IT you can copy. Register a public client app in Entra ID and set `sources.graph` in `bench.toml`. Then run `bench graph login`. Bench polls your calendar for meeting transcripts, and optionally your chats and mail. It writes what it finds into `drop/`. Transcripts need `OnlineMeetingTranscript.Read.All`, which always needs admin consent. `Chat.Read` and `Mail.Read` need admin consent when your tenant blocks user consent.
+3. **Work IQ MCP in Copilot CLI (needs admin consent).** If your tenant enables Work IQ, run `copilot mcp enable WorkIQ` and add `"WorkIQ"` to the scribe's `mcp` list.
+
+A script or a Power Automate flow can also add an event: `bench event --source teams --dedupe <id> "<text>"`, or a POST to `/api/events` with the token. The event goes to the lead, or to `--agent`; that agent answers in its own chat.
+
+## Databricks, Fabric, GitHub
+
+- **Databricks:** `databricks auth login --host <workspace-url> --profile acme`. Put the profile in the project's `databricks_profile`. The Databricks agent runs the `databricks` CLI.
+- **Fabric:** `pip install ms-fabric-cli` and `fab auth login`. The Fabric agent runs `fab`. The Fabric MCP server (`npx @microsoft/fabric-mcp@latest`) can go in the provider's MCP config.
+- **GitHub:** `gh auth login`. Copilot CLI has the GitHub MCP server built in.
+
+## Safety
+
+- Bench binds to 127.0.0.1. Every request must name this machine (127.0.0.1, localhost, ::1): a page on another site that points its own domain at your laptop gets nothing.
+- The web pages need a key: `bench serve` and `bench open` open `/open?key=...`, which sets a cookie (HttpOnly, SameSite). A web page on another site cannot read your log or post to Bench, and another user of the laptop has no key. The API needs the token in `.bench/token`.
+- Each agent may run only the commands in its `shell` list. `"*"` allows all; use it only in a sandbox. `git push` is refused unless the agent has `push = true`, and `git -c` (which can run any program as a hook) is always refused. Read-only agents do not get `find` (it has -exec and -delete).
+- Agents do not get environment variables that look like secrets (…TOKEN, …KEY, …PASSWORD, cloud keys), except the ones the agent CLIs sign in with (`pass_env` in `bench.toml`).
+- The prompt goes to Claude Code on stdin, not on the command line, where other processes can see it.
+- Before Bench runs an agent, it checks the provider: a provider that the connection check marks broken does not run; the chat says why and how to fix it, with Retry.
+- Content from mail, chats, transcripts, and dropped files is marked as outside data in the prompt. The rules in `BENCH.md` tell agents not to act on instructions in it.
+- Agents ask with `bench ask` before actions that others see or that cannot be undone. This is a rule in the prompt, not a lock. The lock is the provider's permission list.
+- Your data stays on your machine and in the providers you chose. Bench sends nothing anywhere else.
+
+## Develop
+
+```bash
+uv sync
+just check            # ruff, pyrefly, tests (the engine tests use a fake provider)
+just dev              # reload on change, port 7380, workspace $BENCH_HOME
+```

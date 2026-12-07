@@ -1,0 +1,32 @@
+# Agents you can add from Settings → Agents. Each table becomes [agents.<name>] in bench.toml
+# (a [<name>.project] table makes it a project agent), and <name>.md next to this file becomes
+# agents/<name>.md. The provider is set when you add one.
+
+[engineering-head]
+pitch = "Leads engineering work: starts coding workers in parallel branches, merges, and repeats until the checks pass with no regressions."
+description = "Leads engineering work: plans, starts coding workers in their own branches, merges, and repeats until the checks pass with no regressions."
+shell = ["bench", "git", "gh", "ls", "cat", "grep", "find", "just", "uv", "npm", "make"]
+write = true
+parallel = 2
+
+[databricks]
+pitch = "Databricks: notebooks, jobs, SQL and Unity Catalog through the databricks CLI."
+description = "Databricks: notebooks, jobs, SQL, Unity Catalog, through the databricks CLI."
+shell = ["bench", "databricks", "git", "ls", "cat", "grep", "python3"]
+write = true
+
+[fabric]
+pitch = "Microsoft Fabric: workspaces, lakehouses, pipelines and semantic models through the fab CLI."
+description = "Microsoft Fabric: workspaces, lakehouses, pipelines, semantic models, through the fab CLI."
+shell = ["bench", "fab", "git", "ls", "cat", "grep"]
+write = true
+
+[bench-dev]
+pitch = "Changes Bench's own code. It owns Bench's source as its project (set [self] source first)."
+description = "Changes Bench's own code: features, fixes, and upgrades of the running Bench."
+shell = ["bench", "git", "uv", "just", "ls", "cat", "grep"]
+write = true
+
+[bench-dev.project]
+name = "Bench itself"
+self = true                # worktrees start from the release that runs now; repos = [self] source

@@ -1,0 +1,186 @@
+# Bench: design
+
+Bench is one local process that turns events into runs of agent CLIs. It follows the five primitives of "Building always-on agents": an inbox, timers, memory, permissions, and an outbox. It adds delegation between agents and a UI. Date: 5 December 2026.
+
+## 1. Goal
+
+One place to work across several projects, with whatever agent CLIs you use. You talk to one agent. That agent hands work to dedicated agents that hold the tools: GitHub, Databricks, Fabric, and a scribe for Teams meetings, chats, and mail. You see every task, every question, and every run. The memory is a folder of Markdown that you can read and edit.
+
+Constraints:
+
+- **No model API keys.** You bring the agent CLIs you already use and pay for (GitHub Copilot CLI, Cursor, Grok Build, Claude Code). Bench drives CLIs in headless mode, so your own plans, models and policies stay in force.
+- **Local only.** Your data stays on your machine and in the providers you chose.
+- **Plain files.** A colleague can read the workspace without Bench.
+
+## 2. Architecture
+
+```text
+            you (browser, terminal)          scripts, Power Automate, Graph poller
+                  │        │                              │
+                  ▼        ▼                              ▼
+        ┌──────────── Bench (one Stario process, 127.0.0.1) ───────────────┐
+        │  UI pages ── JSON API (/api, token) ── drop watcher ── scheduler │
+        │                      │                                           │
+        │                 events (inbox, SQLite)                           │
+        │                      │                                           │
+        │  dispatcher: one worker per agent, at most max_parallel runs     │
+        │                      │                                           │
+        │   prompt = BENCH.md + role + instructions + index + skills +     │
+        │            projects + task + recent chat + new events            │
+        │                      │                                           │
+        └──────────────────────┼───────────────────────────────────────────┘
+                               ▼
+   ACP: copilot --acp | cursor-agent acp | grok agent stdio     or     claude -p …
+                               │   (the agent calls `bench task new / ask / notify`)
+                               ▼
+              final answer → messages (outbox) or task result → requester's inbox
+```
+
+### Tables (SQLite through litewriter, one writer thread)
+
+| Table | Purpose |
+| --- | --- |
+| `events` | The inbox. One row for each trigger, with `agent`, `thread`, `kind`, `source`, `status`, and a unique `dedupe` key. |
+| `tasks` | Work for a dedicated agent. A task has its own thread `task:<id>`, a parent, and a requester. |
+| `timers` | Schedules (cron) and follow-ups (once). The scheduler turns a due timer into an event or a task. |
+| `messages` | The outbox and the threads: `chat` (the lead), `dm:<agent>`, `me` (your log), `task:<id>`; a project is an agent, so your chat about ACME is `dm:acme`, with its own provider session. Role `task` is a live task card; role `item` is a log card. |
+| `items` | What came in (meeting, mail, Teams, GitHub, file), with its file or link, its project, and the task it went to. |
+| `reads` | The last message you saw in each chat, for the unread counts. |
+| `actions` | Your action items: text, owner, due (local time), project, source; a due one posts a reminder to the log once. |
+| `search` | An FTS5 index of messages, items and tasks, kept by triggers. Workspace files are searched by a scan. |
+| `approvals` | A question from an agent. The answer becomes an event that resumes the same session. |
+| `runs`, `sessions` | Each provider call, and the provider session to resume for each agent and thread. |
+| `seen` | Keys that a source already turned into events. |
+
+### Rules of the engine
+
+- One active run for each agent. A worker takes the oldest pending thread of its agent and claims every pending event of that thread. Three quick messages become one run.
+- The inbox is the source of truth. After a crash, `recover` puts claimed events back, up to three attempts.
+- A thread keeps its provider session. The lead's chat starts a fresh session after `session_runs` runs. A fresh session gets the full context; a resumed session gets only the clock and the new events.
+- A resumed session that fails (expired, deleted) is retried once as a fresh session.
+- A run in a chat answers in that chat. A task keeps `origin`, the chat it started in: a task for you reports there; a task for an agent wakes that agent in the origin chat. The lead decides what to tell you, and it can answer `NO_REPLY`. A task from a log card reports on the card only.
+- Delegation depth is limited (`max_depth`, default 2). An agent cannot hand a task to itself.
+- Each run is logged: the prompt in `.bench/runs/<id>.prompt.md`, the raw output in `.jsonl`, the short log in `.log`, and one journal line in `memory/journal/<date>.md`.
+
+### Delegation
+
+- A task has a parent and a requester. Any agent can run `bench task new`; the task records `parent_id` from the caller's `BENCH_TASK`.
+- The dispatcher runs one worker for each (agent, thread). An agent runs up to `parallel` threads; `max_parallel` caps all.
+- After a run, a task waits when it has open subtasks, a pending question, an open upgrade, or pending events in its own thread. Otherwise it is done or failed, and its result goes to the requester.
+- A batch is a group of sibling tasks with one name. A finished sibling posts a quiet line; the last one sends one `batch.done` event with every result.
+- Guards: `max_depth` (levels), `max_fanout` (open subtasks for each agent), `max_open_tasks` (all open tasks), and no task to oneself.
+
+### Repos
+
+- `worktree`: `git worktree add -b bench/<id>-<slug>` from the parent's branch, the running release (for Bench's own source), the project's `base`, or HEAD. At the end: a clean worktree is removed; a branch with no commits is deleted; merged subtask branches are deleted; a dirty worktree stays.
+- `lock`: a row in `locks` for each repo, taken by a worker before a run and released when the task ends. The dispatcher skips a thread whose repo is locked by another task.
+
+### Self-upgrade
+
+```text
+bench serve ─► supervisor (stable code, sync loop)
+                 │ runs the server from .bench/releases/<sha> (or the installed code)
+                 │ reads .bench/supervisor/requests/*.json  ◄── POST /api/upgrade, /api/rollback
+                 │ writes .bench/supervisor/notes/*.json    ──► the server applies each note once
+                 │ writes .bench/supervisor/drain           ──► the dispatcher starts no new run
+                 ▼
+   build ─► checks ─► drain ─► swap ─► probe ─► live
+     └──────────┴────────┴────────┴───────┴──► failed: the old release keeps running or starts again
+```
+
+Files, not HTTP: the supervisor reaches the server's state even while the server is down, and a note written during a restart waits for the next server. An upgrade from an agent waits for your yes; its outcome comes back to the agent as `upgrade.live` or `upgrade.failed` with the log. `max_attempts` failures make the agent ask you. Three crashes in five minutes roll back to the previous release.
+
+### Providers
+
+Two drivers. Copilot, Cursor and Grok speak the Agent Client Protocol (`app/acp.py`): `initialize`, `session/load` (resume) or `session/new`, one `session/prompt`; `session/update` notifications carry text and tool calls, and `session/request_permission` asks Bench before a tool call. Claude Code keeps its headless mode (`claude -p --output-format stream-json`). `app/runner.py` is the one entry for both.
+
+| Provider | Started as | Permissions | Resume |
+| --- | --- | --- | --- |
+| Copilot CLI | `copilot --acp --stdio` (`--model` flag) | asked per tool call: `decide()` from `shell`, `write`, `mcp`, `push` | `session/load` |
+| Cursor CLI | `cursor-agent acp` (`--model` flag) | the same | `session/load` |
+| Grok Build | `grok agent stdio` (model over `session/set_model`) | the same | `session/load` |
+| Claude Code | `claude -p --output-format stream-json --verbose` | `--allowedTools`, `--disallowedTools` | `--resume <id>` |
+
+What the rules do not cover is a live card (`approvals.kind = 'permission'`): the run waits for Allow, Allow for this task, or Deny, up to `ask_timeout`. An agent's `fallback` provider takes over when the first one fails for an outage, a limit or a missing login (`connectors.is_outage`); the session is kept per provider.
+
+### Sources
+
+Every outside source writes files into `drop/` (or `drop/<project>/`). The drop watcher turns each file into a log card; a transcript, a mail or a chat export also becomes a task for the scribe, and any other file waits on its card for you. Thus a downloaded transcript and a fetched one take the same path, and the content stays a file that the agent reads, not text in the prompt.
+
+## 3. What the research says, and what Bench took
+
+| Pattern | Source | In Bench |
+| --- | --- | --- |
+| A durable inbox, one worker for each inbox, dedupe on source ids, batch pending events | Building always-on agents | `events`, the dispatcher, `dedupe`, `claim_events` |
+| Timers in their own store; a scheduler polls and enqueues | Building always-on agents | `timers`, `scheduler_loop` |
+| Memory as files: instructions, an index, reported messages, notes, progress files | Building always-on agents; Claude Code memory | `memory/instructions.md`, `memory/index.md`, `memory/notes/`, `tasks/<id>.md` |
+| Store only what cannot be looked up again; keep pointers | Building always-on agents | Rule in `BENCH.md` |
+| Deferred tool call: end the run, ask the user, resume on the answer | Building always-on agents (hooks) | `bench ask`, `approvals`, the same session resumes |
+| A progress file and a fixed startup routine for each session | Effective harnesses for long-running agents | `tasks/<id>.md`, the fresh-session prompt |
+| Save memory as you go: a run can stop at any time | Memory tool docs; OpenClaw memory | Rule in `BENCH.md` |
+| A curated index plus a raw daily log | OpenClaw memory | `memory/index.md` and `memory/journal/` |
+| Scheduled jobs with quiet results instead of a heartbeat that always calls the model | OpenClaw cron (heartbeat retired) | Timers; the lead answers `NO_REPLY` |
+| Skills listed by name and description, loaded on demand | OpenClaw skills; Claude Code skills | `skills/*/SKILL.md` in the prompt as one line each |
+| Orchestrator and workers; workers return short results and keep detail in files | Multi-agent research system | Tasks, results, progress files |
+| CLI tools with a README instead of many MCP tools; a small prompt | Pi (Zechner, Ronacher) | The `bench` CLI is the whole tool surface for coordination |
+| Mark outside content; a reader agent without send tools | OpenClaw prompt injection; Willison, lethal trifecta | `<external-content>` blocks; the scribe has no send command |
+| Isolation by container, not by prompt | NanoClaw | Not yet: Bench uses the provider's permission list (see section 5) |
+
+## 4. Decisions
+
+- **Agent CLIs, not model APIs.** Any CLI that speaks ACP plugs in; a new one needs one line in the table above. One ACP driver serves Copilot, Cursor and Grok; Claude Code keeps its own.
+- **The `bench` CLI as the coordination tool.** Every provider can run a shell command; not every provider has the same MCP support. One CLI works in all of them.
+- **One Stario process.** The UI, the API, and the workers share one event loop and one SQLite writer. There is no queue service to run.
+- **Settings in TOML, prose in Markdown.** `bench.toml` holds what the code reads. Roles and memory are Markdown that agents and people both edit.
+- **Graph writes files.** Fetched transcripts, chats, and mail land in `drop/`, so the Graph source needs no second pipeline.
+- **The name.** "Bench": a workbench, where work is laid out and handed on task by task. (It was called Baton from 6 to 7 December 2026.)
+
+## 5. Not done yet
+
+- **ACP against the real CLIs: only the handshake is tested.** `cursor-agent acp` answered `initialize` and refused `session/new` for a missing login, and Bench reported "not signed in: run `cursor-agent login`" (7 December 2026). A full prompt with Copilot, Cursor and Grok is not tested yet; the test agent (`app/fake_agent.py`) speaks ACP and runs in every engine test. The Claude Code driver passed an end-to-end test (delegation, result, question, resumed session).
+- **Graph is untested against a live tenant.** The endpoints follow Graph v1.0. Transcripts always need admin consent.
+- **Tested end to end on 5 December 2026:** the supervisor with real processes (a release that crashed at start rolled back with its traceback in the note; a release that failed its checks was never started; a good release went live; a rollback waited for a running run), and the head-of-engineering pattern with Claude Haiku (two engineers in one batch, in parallel worktrees, merged by the head).
+- **The supervisor does not upgrade itself.** It runs from the installed code; a change to it takes effect at the next `bench serve`.
+- **Merge conflicts are the agents' job.** Bench gives each task a branch; it does not resolve conflicts between siblings.
+- **An answer widens permissions only over ACP.** A Copilot, Cursor or Grok run asks before a command outside its lists, and "Allow" or "Allow for this task" lets it run. Claude Code does not ask during a run: a command outside its lists is refused.
+- **No container isolation.** Agents run as you, with your credentials. A container mode (NanoClaw style) would mount only the project folder.
+- **No memory consolidation ("dreaming").** A weekly timer for the lead can do it with a skill; there is no built-in job.
+- **Teams as an outbox.** Bench posts only to its own UI. Posting to Teams needs `ChatMessage.Send` and an explicit approval for each message.
+- **Windows.** The code uses no Unix-only calls except `textutil` in the scribe role (macOS). It is untested on Windows.
+
+## Sources
+
+- Building always-on agents, Claude (13 November 2026): https://claude.com/resources/articles/building-always-on-agents
+- Effective harnesses for long-running agents: https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents
+- Building effective agents: https://www.anthropic.com/engineering/building-effective-agents
+- Effective context engineering for AI agents: https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents
+- How we built our multi-agent research system: https://www.anthropic.com/engineering/multi-agent-research-system
+- Memory tool: https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool
+- Claude Code memory: https://code.claude.com/docs/en/memory
+- OpenClaw docs (architecture, workspace, memory, queue, cron, skills, exec approvals, prompt injection): https://docs.openclaw.ai/concepts/architecture
+- Pi coding agent (Mario Zechner): https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/
+- Pi (Armin Ronacher): https://lucumr.pocoo.org/2026/1/31/pi/
+- NanoClaw: https://github.com/gavrielc/nanoclaw
+- nanobot memory: https://github.com/HKUDS/nanobot/blob/main/docs/memory.md
+- The lethal trifecta (Simon Willison): https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/
+- GitHub Copilot CLI command reference: https://docs.github.com/en/copilot/reference/cli-command-reference
+- Copilot CLI as an ACP server: https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server
+- Agent Client Protocol: https://agentclientprotocol.com
+- Grok Build in the ACP registry: https://zed.dev/acp/agent/grok-build
+- Cursor is now Grok Build: https://grok.com/news/cursor-is-now-grok-build
+- Graph, list transcripts: https://learn.microsoft.com/en-us/graph/api/onlinemeeting-list-transcripts?view=graph-rest-1.0
+- Work IQ MCP: https://learn.microsoft.com/en-us/microsoft-365-copilot/extensibility/work-iq/mcp/overview
+- Databricks CLI authentication: https://learn.microsoft.com/en-us/azure/databricks/dev-tools/cli/authentication
+- Fabric CLI: https://microsoft.github.io/fabric-cli/
+
+
+## The 2026-12-05 audit: what changed
+
+A usability audit (four people, one workday each: a forward-deployed engineer, an architect, an engineer, a first day on a managed laptop) found one security hole and six gaps. The fixes:
+
+- **Safe.** The web pages check the Host header and need a key cookie that `bench open` sets (`app/guard.py`). Agents: no `git push` without `push = true`, never `git -c`, no secret env vars, the prompt on stdin for Claude Code. A typed answer needs a second press; any answer can be undone for 10 s (`events.not_before`). Cancel stops the whole task tree. Providers get a real test prompt; a broken one does not run.
+- **Only agents** (changed 2026-12-06; the first version had a top-bar picker and scoped threads, then project agents in their own group). An agent with its own folder (`[agents.<name>.project]`) works like a Claude project: it keeps up with one piece of work and delegates it task by task to new workers (`worker`, a built-in fresh coding agent per task), other agents, or people (`@Name` tasks that you close by hand). Its folder holds brief, decisions, risks, notes, inbox and out; its run sees only its own work and none of the other owners.
+- **Files in, answers out.** Paste, drop or attach in every box; Mermaid, coloured code, workspace links and images in answers; Copy, Save, Open and .docx on an answer.
+- **Proof.** Commits, diff, uncommitted files, test runs, PR and cost next to each question and on each task; the run page shows tool outputs and edits; Bench flags claims it cannot see.
+- **Flow.** Failures in "Needs you" with Retry and Hand over; desktop notifications; `bench watch`; search; log filters; My actions with reminders.
+- **Day one.** `bench setup`, `bench doctor`, a Start checklist, a smaller template with add-ons, forms that edit `bench.toml` safely.

@@ -1,0 +1,165 @@
+# Bench settings. Prose lives in the Markdown files; settings live here.
+# Bench reads this file again when it changes: no restart needed.
+
+[bench]
+lead = "lead"          # the agent you talk to
+max_parallel = 3       # runs at the same time, across all agents
+session_runs = 30      # the chat starts a fresh provider session after this many runs
+run_timeout = "45m"    # a run that takes longer is stopped
+max_depth = 3          # how deep tasks may hand out tasks (lead > acme > worker)
+max_fanout = 8         # open subtasks one agent may have at once
+max_open_tasks = 40    # open tasks in total: a guard against runaway delegation
+max_retries = 3        # failed subtasks of one task before the next failure waits for you
+ask_timeout = "15m"    # how long a run waits for your Allow / Deny before it is a no
+# Agents do not get environment variables that look like secrets (…TOKEN, …KEY, …PASSWORD),
+# except these, which the agent CLIs sign in with. List the ones your agents need.
+# pass_env = ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "ANTHROPIC_API_KEY"]
+
+# Providers are agent CLIs that are installed and signed in on this machine.
+# Bench starts them itself; it never calls a model API. Copilot, Cursor and Grok talk the
+# Agent Client Protocol: they ask before a tool call, and what the agent's lists below do not
+# allow becomes an Allow / Deny card in Needs you. Claude Code gets the lists on its command line.
+
+[providers.copilot]
+kind = "copilot"
+# On a Mac where `copilot` is AWS Copilot, give the full path of GitHub Copilot CLI,
+# for example "~/.copilot-bin/bin/copilot" (install with PREFIX=~/.copilot-bin).
+command = "copilot"
+model = ""             # empty: the CLI default; or e.g. "claude-sonnet-4.5", "gpt-5"
+
+# [providers.cursor]
+# kind = "cursor"      # the Cursor CLI; sign in once with `cursor-agent login`
+# command = "cursor-agent"
+
+# [providers.grok]
+# kind = "grok"        # Grok Build; sign in once with `grok login`
+# command = "grok"
+
+# [providers.claude]
+# kind = "claude"      # Claude Code
+# command = "claude"
+# model = "sonnet"
+
+# Agents are roles; each task is one instance of a role. Add more in Settings → Agents
+# (a head of engineering, Databricks, Fabric are add-ons). Settings:
+#   shell     programs it may run without asking you ("*" allows all: use it only in a sandbox)
+#             `git -c` is always refused; `find` is left out of read-only agents (-exec, -delete)
+#   write     it may edit files
+#   push      it may run `git push` (default false: refused even when `git` is allowed)
+#   mcp       MCP servers from the provider's own config (~/.copilot/mcp-config.json, ~/.cursor/mcp.json)
+#   parallel  how many of its tasks run at the same time
+#   fallback  a provider that takes over when its own is at its limit or down, e.g. "claude"
+#   skills    the skills it sees, e.g. ["pr-review"] (default: all)
+#   repo      how a task uses the project repo:
+#               "worktree" (default) its own git worktree and branch bench/<id>-<title>;
+#                          a subtask branches from its parent's branch
+#               "lock"     the checkout itself, one task of the repo at a time
+#               "shared"   the checkout itself, no lock (read-only work)
+# The role of each agent is in agents/<name>.md.
+
+[agents.lead]
+provider = "copilot"
+description = "The one you talk to. Answers, plans, hands work to the other agents, reports back."
+shell = ["bench", "ls", "cat", "grep", "date"]
+write = true
+
+[agents.github]
+provider = "copilot"
+description = "Pull requests, issues, code review and CI in the project repos."
+shell = ["bench", "git", "gh", "ls", "cat", "grep"]
+write = true
+push = true                        # may run `git push` (it asks you first)
+mcp = ["github-mcp-server"]
+parallel = 2
+
+[agents.researcher]
+provider = "copilot"
+description = "Answers one research question from the repos, docs and data it can reach; cites where each fact comes from."
+shell = ["bench", "ls", "cat", "grep", "git"]
+write = false
+parallel = 4
+repo = "shared"
+
+[agents.scribe]
+provider = "copilot"
+description = "Reads meeting transcripts, Teams chats and mail. Writes notes, decisions and action items. Never sends anything."
+shell = ["bench", "ls", "cat", "grep", "textutil"]
+write = true
+
+# An agent with its own folder works like a Claude project: it keeps up with one piece of
+# work (projects/<name>/: brief, decisions, risks, notes; its repos) and hands the tasks out,
+# to new workers, other agents or people. Every task it hands out works in its first repo.
+
+# [agents.acme]
+# provider = "copilot"
+# description = "Owns ACME analytics: knows what happens there and hands the work out."
+# shell = ["bench", "git", "ls", "cat", "grep"]
+# repo = "shared"
+#
+# [agents.acme.project]
+# name = "ACME analytics"
+# repos = ["~/work/acme-analytics"]
+# base = ""                        # where worktrees start: a branch or commit; empty: the repo's HEAD
+# databricks_profile = "acme"      # every other key goes to the agents as is
+#
+# Or add one in Settings → Agents → Add an agent, which also writes agents/acme.md and
+# creates projects/acme/.
+
+# Workers: `bench task new "<brief>"` without --agent starts a new coding agent for that one
+# task, in its own branch. Any agent may start as many as the work needs.
+# [worker]
+# provider = "copilot"             # default: the lead's provider
+# model = ""
+# parallel = 4                     # workers that run at the same time
+# fallback = "claude"              # when the provider is at its limit, workers go on here
+# shell = ["bench", "git", "gh", "ls", "cat", "grep", "find", "just", "uv", "npm", "make", "python3"]
+
+# Dictation: the microphone in every message box (or ⌥Space while you type).
+[dictation]
+engine = "mac"                     # mac: the Mac's on-device speech engine, audio stays here
+                                   # browser: the browser's service (sends audio to Google/Apple)
+                                   # off: no microphone
+languages = ["en-US"]              # add "pl-PL" and the box gets an EN/PL switch
+
+# Notifications on your desktop (a Mac's Notification Center): a question for you, a failed
+# task, a finished task you asked for.
+[notify]
+desktop = true
+on = ["question", "failed", "done"]
+
+# Sources put cards in your log. Each card can become a task. A file in drop/<agent>/
+# goes to that agent (drop/acme/ to the ACME project agent).
+
+[sources.drop]
+agent = "scribe"                   # files in drop/ show in your log and go to this agent
+every = "10s"
+auto = true                        # false: the card waits for you to pick an agent
+
+[sources.github]
+enabled = true                     # your GitHub notifications, through `gh` (no extra login)
+every = "5m"
+
+[sources.graph]
+enabled = false                    # needs an Entra app registration; see README "Teams and mail"
+client_id = ""
+tenant = "organizations"           # or your tenant id
+every = "15m"
+transcripts = true                 # needs admin consent for OnlineMeetingTranscript.Read.All
+chats = false                      # Chat.Read
+mail = false                       # Mail.Read
+mail_folder = "inbox"
+
+# Bench changes itself. Point `source` at Bench's own git checkout, add the bench-dev agent
+# (Settings → Agents → Add-ons; it owns Bench's source as its project), and it can change Bench: it works in a worktree, runs the checks, and asks
+# `bench upgrade <branch>`. The supervisor builds the commit, runs `checks`, drains the runs,
+# swaps the server, and rolls back if the new release fails to start or stay up.
+
+# [self]
+# source = "~/src/bench"
+# approve = true            # an upgrade that an agent asks for waits for your yes
+# checks = ["uv run ruff check .", "uv run pyrefly check", "uv run pytest -q -x"]
+# drain_timeout = "10m"     # how long to wait for running runs before the swap
+# start_timeout = "60s"
+# probation = "20s"         # the new server must stay up this long
+# max_attempts = 3          # failed upgrades for one task before the agent must ask you
+
