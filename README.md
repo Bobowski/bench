@@ -46,7 +46,7 @@ bench service status
 bench service uninstall
 ```
 
-The service runs `bench serve --no-open` at login and starts it again when it stops. Its output goes to `~/Bench/.bench/logs/service.log`; the server's own log is `.bench/logs/server.log`. `--dry-run` prints the file and changes nothing. It binds to 127.0.0.1 only and opens the browser with a one-time key: the pages need it (see Safety). `bench open` opens it again. A second `bench serve` on the same workspace stops at once and names the pid and port of the first. `bench serve --direct` runs the server with no supervisor.
+The service runs `bench serve --no-open` at login and starts it again when it fails. It keeps the proxy and certificate variables of the shell you install it from (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`) and `BENCH_KEYRING`, `BENCH_STATE_ROOT`, `XDG_STATE_HOME`; the unit file is 0600. When you already run Bench by hand on that workspace, the service exits quietly and does not try again until the next login. Its output goes to `~/Bench/.bench/logs/service.log`; the server's own log is `.bench/logs/server.log`. `--dry-run` prints the file and changes nothing. It binds to 127.0.0.1 only and opens the browser with a one-time key: the pages need it (see Safety). `bench open` opens it again. A second `bench serve` on the same workspace stops at once and names the pid and port of the first. `bench serve --direct` runs the server with no supervisor.
 
 ### Behind a corporate proxy
 
@@ -116,9 +116,9 @@ Copilot, Cursor and Grok speak the Agent Client Protocol (ACP): Bench starts `co
 
 Over ACP the CLI asks before a tool call, and Bench answers from the agent's settings:
 
-- A command runs when every program in it is on the agent's `shell` list (`*` allows all). Bench also reads the commands inside `$(...)`, backticks, `bash -c` and `eval`. `git push` (unless `push = true`) and `git -c` are always refused, also inside `cd x && git push` or `env git push`.
+- A command runs when every program in it is on the agent's `shell` list (`*` allows all). Bench also reads the commands inside `$(...)`, backticks, `bash -c` and `eval`. `git push` (unless `push = true`) and `git -c` are refused, also inside `cd x && git push` or `env git push`. With `git` on the list, only the everyday git commands run without a question (see Safety).
 - A redirection into a file (`> out.txt`) needs `write = true`.
-- Reading is free. Editing needs `write = true`. An MCP tool needs its server on the `mcp` list.
+- Reading is free, but not Bench's own files or a repo's `.git`. Editing needs `write = true`. An MCP tool needs its server on the `mcp` list.
 - Anything else is a card in "Needs you": Allow once, Allow for this task, or Deny. The run waits for your answer, up to `ask_timeout` (15 min), then it is a no. The card stays in the conversation as one bubble: after your answer it says "You allowed: npm test (for this task)", or "Not allowed (no answer in 15 min)".
 - Every decision goes into the audit trail: the tool call, the verdict, and who decided (the rules, you, or no answer). See "Audit trail".
 
@@ -272,7 +272,7 @@ Branches (from a project card) lists the worktrees and `bench/*` branches in you
 
 "Needs you" holds the questions, the failed tasks, a daily limit that was hit, and a full disk. A failed task has Retry (the same brief, a fresh session), Hand over (to another agent), Log, and a button to put it away. A queued task that nothing will start shows "Stuck? Retry". A question answered with a button or with typed text (which needs a second press) can be taken back for 10 seconds.
 
-Bench tells you when a question or a permission card waits, when a task you asked for fails, and when a reminder is due. Add `"done"` to `[notify] on` for finished tasks too. It sends at most one notification per task in 2 minutes, and a burst goes out as one ("3 things need you"). The ways out:
+Bench tells you when a question or a permission card waits, when a task you asked for fails, and when a reminder is due. Add `"done"` to `[notify] on` for finished tasks too. Nothing is dropped: a second notice for the same task within 2 minutes, and what comes in a burst, go out together as one ("3 things need you"). The open browser tab shows each one at once. The ways out:
 
 - The desktop: Notification Center on a Mac, `notify-send` on Linux (when installed). `[notify] desktop = false` turns it off.
 - The open browser tab: press "Allow in this browser" in Settings → Start.
@@ -281,7 +281,7 @@ Bench tells you when a question or a permission card waits, when a task you aske
 
 `BENCH_NOTIFY=0` stops every desktop and phone notification (the tests set it). In a terminal next to your editor, `bench watch` prints one line per question and result; answer a question with y, n, d (the diff) or a typed answer.
 
-Search (the box in the top bar, or press /) finds words in your log, the chats, tasks and results, the runs (what each agent said, the tools it used, its commands), and the workspace files. All of it is in one SQLite FTS5 index; a changed file goes in again at the next search. Filters: one kind (Log and chat, What came in, Tasks, Runs, Files) and one project.
+Search (the box in the top bar, or press /) finds words in your log, the chats, tasks and results, the runs (what each agent said, the tools it used, its commands), and the workspace files. All of it is in one SQLite FTS5 index; a changed file goes in again at the next search. The file scan skips hidden folders (`.bench`, `.git`), `drop/`, and dependency folders such as `node_modules`. Runs from before this version are not in the index. Filters: one kind (Log and chat, What came in, Tasks, Runs, Files) and one project.
 
 Cancel on a task has Undo in its toast, and a cancelled task has Restore: it goes back to the queue with its conversation and its provider session (`bench task restore <id>`). The log has filters (notes, meetings, mail, Teams, GitHub, files, open only), day dividers, and Show older.
 
@@ -314,11 +314,11 @@ Bench keeps a row for each permission decision (the tool call, the verdict, and 
 
 ```bash
 bench backup                      # ~/Bench-backup-20261207-1430.tar.gz, next to the workspace
-bench backup /Volumes/USB/        # into a folder
+bench backup /Volumes/USB/bench   # into a folder (made when it is not there)
 bench restore ~/Bench-backup-20261207-1430.tar.gz --to ~/Bench
 ```
 
-A backup holds the workspace and the database (taken with SQLite's online backup, so Bench can run). It leaves out the worktrees, the releases, and every secret and token. After a restore, set your secrets and sign-ins again. `bench restore` unpacks only into a new or empty folder (`--force` overrides).
+A backup holds the workspace and the database (taken with SQLite's online backup, so Bench can run). It leaves out the worktrees, the releases, and every secret and token. After a restore, set your secrets and sign-ins again. `bench restore` unpacks only into a new or empty folder (`--force` overrides). A path that does not end in `.tar.gz` is a folder. The archive is readable only by you (0600): it holds your chats and run logs.
 
 Bench removes run files (`.bench/runs/`) older than `[bench] keep_runs` (default `"30d"`), and rotates `server.log` and `service.log` at 5 MB (three old copies). When the disk has less than 200 MB free, no new run starts, a card in "Needs you" says so, and the runs go on when there is space again.
 
@@ -383,26 +383,31 @@ Untested against real servers: the sign-in follows the spec and is tested agains
 
 ## Safety
 
+Read this first: the rules below are guard rails, not a sandbox. An agent CLI runs as your user, with your files and your network. The rules stop mistakes and the plain attempts; a program that wants out, and has a general tool to do it with, gets out. `"*"` or a general interpreter (`python3`, `node`, `bash`, `sh`, `make`, `npm`, `uv`) on a `shell` list is full access as your user: such an agent can read `bench.toml`, the private store and the keychain, and push. For work you do not trust (outside content with wide rules, code from strangers), run Bench in a container, a VM, or under a separate macOS or Linux user.
+
 - Bench binds to 127.0.0.1. Every request must name this machine (127.0.0.1, localhost, ::1): a page on another site that points its own domain at your laptop gets nothing.
 - The web pages need a session. `bench serve` and `bench open` ask the API for a one-time key and open `/open?key=...`. The key works once, for two minutes. It starts a session: a random id in the cookie `bench_<port>_session` (HttpOnly, SameSite=Strict), its hash in the database. A session lasts 30 days after its last use. A cookie for one port does not open another.
 - Two kinds of API token:
   - Your owner token. It is in the OS keychain (macOS Keychain, Linux Secret Service), or in a 0600 file in `~/.local/state/bench/<hash>/` when there is no keychain. `bench` reads it; `bench token` prints it for your own scripts. `BENCH_KEYRING=0` turns the keychain off; `BENCH_STATE_ROOT` moves the folder.
   - A run token. Each agent run gets its own token in `BENCH_TOKEN`. The token ends with the run. The API reads the agent, its task and its chat from the token, never from a header.
-- Only you may do these things: read the audit trail, restore a task or a timer, answer a question or a permission card, upgrade without a yes, roll back, cancel or retry a task the agent did not hand out, add an event or a timer for another agent, write in a chat in your name, test connections, and mint the `bench open` key. An agent gets 403.
-- Agents may not read or change Bench's own files: `.bench/` (except their worktrees in `.bench/worktrees/`), `bench.toml`, and the private store. For ACP agents, `decide()` denies a read, an edit or a command that names them (also through `..`, a glob or a symbolic link). Claude Code gets `--disallowedTools` Read, Edit and Write rules for them. Claude Code's rules do not cover `Bash`: an agent with `cat` or `python3` on its `shell` list can still read a file. Agents run as your user, so `"*"` or an interpreter on the `shell` list gives full access.
-- Each agent may run only the commands in its `shell` list. `"*"` allows all; use it only in a sandbox. Bench always refuses these commands:
-  - `git push` unless the agent has `push = true`;
-  - `git -c`, `git -cKEY=VALUE`, `--config-env`, `--exec-path`, and `git config KEY VALUE` (each can run any program);
-  - `bench secret`, `bench token`, `bench answer`, `bench rollback`, `bench open`, `bench serve`, `bench account`, `bench mcp`, `bench mcp-token`, `bench audit`, `bench backup`, `bench restore`, `bench service`, `bench doctor` and the other setup commands.
-- A command that Bench cannot read for sure asks you first, also with `"*"`: a variable (`$X`, `${X}`), a substitution (`$(...)`, backticks), `eval`, `source`, `bash -c`, a here-string (`<<<`), or a `GIT_*`, `LD_*` or `DYLD_*` assignment.
+- Only you may do these things: read the audit trail, restore a task or a timer, answer a question or a permission card, upgrade without a yes, roll back, cancel or retry a task the agent did not hand out, add an event or a timer for another agent, write in a chat in your name, test connections, run `bench watch`, and mint the `bench open` key. An agent gets 403.
+- An agent reads through the API only its own work: its chat with you, its run, the tasks it works on or handed out and their subtasks and parents, the tasks of its project, its own timers and questions. The lead reads every task (it plans them), but not your chats with other agents. This is a rule of the API; an agent with a wide `shell` list can still read files.
+- Agents may not read or change Bench's own files: `.bench/` (except their worktrees in `.bench/worktrees/`), `bench.toml`, and the private store. Nor a repo's `.git` folder: its config and hooks run programs. For ACP agents, `decide()` denies a read, an edit or a command that names them: also through `..`, a glob, a symbolic link, another letter case (`BENCH.TOML` is the same file on a Mac), `KEY=path`, git's `rev:path` and `-C folder`, or a field of the tool call that Bench does not know. A search of a folder that holds them (the workspace root, your home) asks. Claude Code gets `--disallowedTools` Read, Edit and Write rules for Bench's files, and Edit and Write rules for `.git`. Limits: Claude Code's rules do not cover `Bash` (an agent with `cat` on its `shell` list reads a file there), and `git diff` or `git log -p` in a workspace that is a git repo shows `bench.toml` (it holds no secrets). `.bench/` is 0700 and its database and logs 0600, against other users of the machine.
+- Each agent may run only the commands in its `shell` list. Bench refuses these commands in any position of a line, also behind `env`, `nice`, `nohup`, `time`, `timeout`, `command` or `xargs`:
+  - `git push`, `git send-pack` and `git http-push` unless the agent has `push = true`;
+  - `git -c`, `git -cKEY=VALUE`, `--config-env`, `--exec-path`, and a `git config` that sets a value (each can run any program);
+  - `bench secret`, `bench token`, `bench answer`, `bench rollback`, `bench open`, `bench serve`, `bench account`, `bench mcp`, `bench mcp-token`, `bench audit`, `bench backup`, `bench restore`, `bench service`, `bench doctor` and the other setup commands. `bench token` and `bench secret` also refuse by themselves inside an agent run.
+- `git` on a `shell` list is not all of git. These run without a question: `status`, `log`, `diff`, `show`, `add`, `commit`, `branch`, `checkout`, `switch`, `restore`, `merge`, `stash`, `rev-parse`, `ls-files`, `blame`, `fetch`, `pull`, `tag -l`, `remote -v`, `worktree list`, and a `git config` that reads. Any other subcommand asks you (`rebase`, `reset`, `clone`, `submodule`, `bisect`, `grep`, ...): many of them run a program of the caller's choice. So does an option that names a program or a file: `--upload-pack`, `--receive-pack`, `--exec`, `-x`, `--extcmd`, `--config`, `--ext-diff`, `--output`, a merge strategy. "Allow for this task" on `git rebase` covers the task. A git alias in your own `~/.gitconfig` is outside this list: it asks.
+- A command that Bench cannot read for sure asks you first, also with `"*"`: a variable (`$X`, `${X}`), a substitution (`$(...)`, backticks), `$'...'` and `$"..."`, brace expansion (`{a,b}`), a backslash inside a word, `~user`, `eval`, `exec`, `source`, `sudo`, `xargs`, `bash -c`, a here-string (`<<<`), a wrapper option Bench does not know, or a `GIT_*`, `LD_*` or `DYLD_*` assignment.
 - Each worktree that Bench creates has its own pre-push hook. The hook refuses a push unless the agent has `push = true`. The repo's other hooks stay.
 - A web fetch asks you unless its host is on the agent's `fetch` list (for example `fetch = ["docs.python.org"]`; default empty). An MCP tool runs without asking only when the CLI names its server exactly and the server is on the agent's `mcp` list. "Allow for this task" remembers the program and its subcommand (`npm test`, `git commit`), or the MCP server and tool, never a kind of tool.
-- MCP tokens and other account tokens stay in the private store. A run gets only the tokens of the servers its agent may use, and Bench redacts them on every line it records (see Accounts and MCP sign-in).
+- MCP tokens and other account tokens stay in the private store. A run gets only the tokens of the servers its agent may use, and Bench redacts them on every line it records, also a fresh token that `bench mcp-token` hands out in mid-run (see Accounts and MCP sign-in). Bench signs in only over HTTPS (or to this machine): the authorization server, its metadata, and its registration and revocation endpoints.
 - Agents do not get environment variables that look like secrets (…TOKEN, …KEY, …PASSWORD, cloud keys), except the ones the agent CLIs sign in with (`pass_env` in `bench.toml`). They never get `GIT_*`, `LD_*` or `DYLD_*` variables.
 - The prompt goes to Claude Code on stdin, not on the command line, where other processes can see it.
 - Before Bench runs an agent, it checks the provider: a provider that the connection check marks broken does not run; the chat says why and how to fix it, with Retry.
 - Outside content (dropped files, mail, transcripts, Graph, GitHub items, webhooks and `bench event`) is wrapped in `<external-content id="...">` with a random id for each run. Bench escapes any such tag in the content, so the content cannot close the block.
-- A run that reads outside content runs in quarantine. Its rules are narrowed for that run (for a task, for the rest of the task): only `bench` runs without asking, it writes only in its task folder, and every fetch and MCP tool asks you. Claude Code gets the same rules as flags. The prompt says so.
+- A run that reads outside content runs in quarantine. Its rules are narrowed for that run (for a task, for the rest of the task): only `bench` runs without asking, it writes only in its task folder, every fetch and MCP tool asks you, and it gets no MCP token. Claude Code gets the same rules as flags. The prompt says so.
+- Quarantine travels with the work. What a run in quarantine hands out is outside content too: a task from `bench task new` or `bench fanout`, a timer from `bench timer add`, and the result that goes back to whoever asked. Those runs are in quarantine as well. Known limits: reading stays free in quarantine (also files outside the workspace); and in a chat (not a task) the quarantine ends with the run, while the CLI's own session still holds the outside text for the next run. Give agents that read mail, transcripts or web pages a short `shell` list.
 - Stop, Cancel, a timeout and Bench's shutdown stop the agent CLI and every process it started: TERM to its process group, then KILL after 5 s. A CLI whose output Bench cannot read (a line over the limit) is stopped too, and the run fails with the reason.
 - A dropped file gets its card before Bench moves it, so a crash cannot lose it.
 - Agents ask with `bench ask` before actions that others see or that cannot be undone. This is a rule in the prompt, not a lock. The locks are the rules above.
