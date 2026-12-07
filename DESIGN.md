@@ -47,12 +47,16 @@ Constraints:
 | `items` | What came in (meeting, mail, Teams, GitHub, file), with its file or link, its project, and the task it went to. |
 | `reads` | The last message you saw in each chat, for the unread counts. |
 | `actions` | Your action items: text, owner, due (local time), project, source; a due one posts a reminder to the log once. |
-| `search` | An FTS5 index of messages, items and tasks, kept by triggers. Workspace files are searched by a scan. |
+| `search` | An FTS5 index of messages, items, tasks (triggers), runs (the agent's text, tool names and commands, written when a run ends) and workspace files (changed files go in at each search). |
 | `approvals` | A question from an agent. The answer becomes an event that resumes the same session. |
 | `runs`, `sessions` | Each provider call, and the provider session to resume for each agent and thread. |
 | `seen` | Keys that a source already turned into events. |
 | `accounts` | What Bench signed in to (`app/accounts.py`): kind (`mcp`, `graph`, `github`), name, URL, issuer, resource, scopes, who may use it, expiry, status, last use. The tokens are in the private store, never here. |
 | `secret_uses` | When a run last got each secret, and for which agent. Never the value. |
+| `audit` | One row for each permission decision (tool call, verdict, who decided: rules, you, timeout) and each owner action (`app/audit.py`). Rows never change. |
+| `budget_days` | "Raise for today" and "Keep paused" per day and agent (`*` = all agents), `app/budget.py`. Usage comes from `runs`. |
+| `notices` | The newest notifications (two days), for the open browser tab. |
+| `search_files` | The mtime of each workspace file in the `search` index. |
 
 ### Rules of the engine
 
@@ -103,7 +107,7 @@ Two drivers. Copilot, Cursor and Grok speak the Agent Client Protocol (`app/acp.
 | Grok Build | `grok agent stdio` (model over `session/set_model`) | the same | `session/load` |
 | Claude Code | `claude -p --output-format stream-json --verbose` | `--allowedTools`, `--disallowedTools` | `--resume <id>` |
 
-What the rules do not cover is a live card (`approvals.kind = 'permission'`): the run waits for Allow, Allow for this task, or Deny, up to `ask_timeout`. "Allow for this task" remembers a program with its subcommand, or an MCP server with its tool; a call with neither counts once. An agent's `fallback` provider takes over when the first one fails for an outage, a limit or a missing login (`connectors.is_outage`); the session is kept per provider.
+What the rules do not cover is a live card (`approvals.kind = 'permission'`): the run waits for Allow once, Allow for this task, or Deny, up to `ask_timeout`. "Allow for this task" remembers a program with its subcommand, or an MCP server with its tool; a call with neither counts once. An agent's `fallback` provider takes over when the first one fails for an outage, a limit or a missing login (`connectors.is_outage`); the session is kept per provider.
 
 ### Accounts and MCP sign-in
 
@@ -158,7 +162,8 @@ Every outside source writes files into `drop/` (or `drop/<project>/`). The drop 
 - **No container isolation.** Agents run as you, with your credentials. A container mode (NanoClaw style) would mount only the project folder.
 - **No memory consolidation ("dreaming").** A weekly timer for the lead can do it with a skill; there is no built-in job.
 - **Teams as an outbox.** Bench posts only to its own UI. Posting to Teams needs `ChatMessage.Send` and an explicit approval for each message.
-- **Windows.** The code uses no Unix-only calls except `textutil` in the scribe role (macOS). It is untested on Windows.
+- **Windows.** Not supported. Bench runs on macOS and Linux; on Windows, use WSL. On Linux and WSL the macOS-only parts (dictation, `textutil`, Notification Center) say "not on this system" (`app/system.py`).
+- **Real CLI transcripts.** `tests/fixtures/acp/` holds the documented shapes, not recordings. `bench doctor --live` makes recordings; none are in the repo yet.
 
 ## Sources
 
@@ -219,3 +224,20 @@ The owner wanted MCP servers to work with OAuth sign-in, not only with secrets i
 - **Settings.** Connections shows each MCP server's sign-in state with Sign in, Sign out, Test and Used by; "Add MCP server" discovers, signs in and edits `bench.toml`. A new Accounts tab lists every sign-in. Secrets shows who uses each secret and when a run last got it.
 - **Microsoft 365** signs in with PKCE on the loopback; the token moved from `.bench/graph.json` to the private store. **GitHub** shows `gh`'s sign-in; a device-flow sign-in needs your own OAuth app's client id. `GH_TOKEN` goes only to agents that work on GitHub.
 - **CLI.** `bench account ls|login|logout`, `bench mcp add`, `bench mcp-token` (run tokens only).
+
+## The 2026-12-07 daily-use pass: what changed
+
+The owner wanted Bench to be safe to leave on all day. The changes:
+
+- **Audit trail.** `audit` keeps each permission decision and each owner action. Settings → Activity has filters and CSV; `bench audit` prints the rows. A run page explains itself: the prompt file, the rules in force (recorded in `.bench/runs/<id>.rules.json` at the start), and each tool call with its verdict.
+- **Questions in place.** A question or a permission card is one message (`role = 'ask'`, `ref` = the approval). It shows the yellow card while it waits, then the question with your answer under it. No "asks:" line and no "Answer to #" message. One set of labels: Allow once, Allow for this task, Deny.
+- **Budgets.** Daily limits on runs, cost and tokens, for all agents and per agent. The dispatcher holds the events of an agent at its limit and asks you once (`approvals.kind = 'budget'`).
+- **Notifications.** One way out (`Notifier.send`): the browser tab (`notices`), the desktop (osascript, notify-send), ntfy. Nothing leaves under pytest or with `BENCH_NOTIFY=0`. Calm by default: questions, failures of your tasks, reminders; one per task per 2 min; bursts grouped.
+- **Linux and WSL.** `app/system.py` says what this system has; `bench doctor` prints it.
+- **Background service.** `bench service` writes a launchd agent or a systemd user unit (`app/service.py`).
+- **Timer catch-up.** The next time counts from now, so a missed schedule fires once; the prompt says it is late.
+- **Backup and cleanup.** `bench backup` / `bench restore` (`app/backup.py`); `app/housekeeping.py` prunes run files (`keep_runs`), rotates logs, and pauses runs on a full disk (`approvals.kind = 'disk'`).
+- **Undo.** A cancelled task comes back with its thread and session (`data.restore_task`); a deleted timer stays 7 days (`timers.deleted`). The toast carries Undo (`$_undo`).
+- **Search** over runs and files, with kind and project filters.
+- **Installers ask first**, and Connect shows the CLI's version.
+- **Real CLIs.** `tests/fixtures/acp/` and `replay.py` play the documented shapes against the driver; `bench doctor --live` records real transcripts in the same format.

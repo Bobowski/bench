@@ -194,8 +194,14 @@ Your answers, under the bubble, on your side (right-aligned). Round pills, 2 px 
 - `.reply.write`: "Write an answer…". Dashed, muted. It opens a `.reply-form`.
 - `.reply.quiet`: a way out ("Put away", "Log"). No outline.
 
-The answer sent is the option the agent gave; the chip may say it in plain words
-(`Allow` → "Yes, once", `Deny` → "No"). Put `*busy(...)` on each chip that calls the server.
+The chip says the option the agent gave. A permission card always has the same three:
+"Allow once" (main), "Allow for this task", "Deny" (`.no`). Put `*busy(...)` on each chip
+that calls the server.
+
+A question stays where it was asked (`render_ask()`): while it waits it is the yellow card;
+after, a paper bubble with the question and one `.answered` line under a hairline ("You
+allowed: npm test (for this task)", "Not allowed (no answer in 15 min)"). The colour is on
+its icon only.
 
 ### Log row — `.log-row`
 
@@ -374,7 +380,8 @@ h.P({"class": "empty"}, "No tasks here.")
 ### Toast
 
 Set `$_toast` from a handler (`SSE(w).patch_signals({"_toast": "Saved."})`) or dispatch
-`bench-toast` from JS. It is a paper card with the ink edge and `--pop-lg`, top right
+`bench-toast` from JS. An action that can be undone also sets `$_undo` to the URL that takes
+it back: the toast shows an Undo button and stays 8 s. It is a paper card with the ink edge and `--pop-lg`, top right
 (bottom on a phone), for 4 s. Write what happened, in a few words.
 
 ### Popover and menu
