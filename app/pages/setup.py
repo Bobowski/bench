@@ -11,10 +11,11 @@ from stario.datastar import SSE, at, data, literal, read_signals
 from stario.json import dumps
 from stario.markup import HtmlElement
 
-from app import audit, configure, vault
+from app import audit, budget, configure, vault
 from app import data as db_
 from app.accounts import Accounts
 from app.avatars import EYES, HATS, PALETTE, STATES, Avatars, draw
+from app.budget import Usage
 from app.catalog import CATALOG
 from app.connect import Job, run_in_pty
 from app.connectors import Connection, Connections
@@ -307,7 +308,15 @@ class SetupPage:
         if kind not in CATALOG:
             SSE(w).patch_signals({"_toast": f"Bench does not know {kind}."})
             return
-        c.app.create_task(self.connections.connect(kind))
+        s = await read_signals(c.req)
+        if s.get("cancel"):
+            self.connections.cancel_connect(kind)
+            w.empty()
+            return
+        confirmed = bool(s.get("confirm"))
+        if confirmed:
+            await self.db.write(audit.record, "settings", f"install {kind}", CATALOG[kind].install)
+        c.app.create_task(self.connections.connect(kind, confirmed))
         SSE(w).patch_signals({"_toast": f"Connecting {CATALOG[kind].title}…"})
 
     async def secret_put(self, c: Context, w: Writer) -> None:
@@ -335,7 +344,7 @@ class SetupPage:
         if self.engine.notifier is None:
             SSE(w).patch_signals({"_toast": "Notifications are off while the engine is off."})
             return
-        await self.engine.notifier.send("done", "Bench", "Notifications work.")
+        await self.engine.notifier.send("test", "Bench", "Notifications work.")
         SSE(w).patch_signals({"_toast": "Sent. Look at the top right of your screen."})
 
     async def say_hello(self, c: Context, w: Writer) -> None:
@@ -372,7 +381,8 @@ class SetupPage:
             await asyncio.to_thread(
                 self.avatars.set_part, name, str(s.get("part", "")), str(s.get("value", ""))
             )
-        SSE(w).patch_elements(render_agent_card(agent, self.avatars, open_editor=True))
+        used = budget.usage_by_agent(self.db, budget.day_start_utc()).get(name)
+        SSE(w).patch_elements(render_agent_card(agent, self.avatars, True, used))
 
     def conn_view(self) -> HtmlElement:
         c = self.connections
@@ -423,8 +433,9 @@ class SetupPage:
         elif settings is None:
             body = h.P({"class": "callout bad"}, icon("alert"), error)
         elif tab == "agents":
+            used = budget.usage_by_agent(self.db, budget.day_start_utc())
             body = h.Div(
-                render_agents(settings, self.avatars),
+                render_agents(settings, self.avatars, used),
                 render_workers(settings),
                 render_add_agent(settings),
                 render_addons(settings),
@@ -609,8 +620,38 @@ def _kind_of(c: Connection) -> str:
     return c.transport if c.group == "Providers" and c.transport in CATALOG else ""
 
 
+def render_confirm(job: Job) -> HtmlElement:
+    """A missing CLI: the exact installer line, and nothing runs before your yes."""
+    return h.Div(
+        {"class": "card connect-job"},
+        h.P(badge("conn-off"), " ", job.detail),
+        h.Pre({"class": "log"}, job.install),
+        h.Div(
+            {"class": "row-actions"},
+            h.Button(
+                {"type": "button", "class": "btn small primary"},
+                data.on(
+                    "click", at.post(CONNECT.href(job.kind), payload=literal({"confirm": True}))
+                ),
+                *busy(f"_binstall_{job.kind}"),
+                icon("play"),
+                "Run the installer",
+            ),
+            h.Button(
+                {"type": "button", "class": "btn small ghost"},
+                data.on(
+                    "click", at.post(CONNECT.href(job.kind), payload=literal({"cancel": True}))
+                ),
+                "Cancel",
+            ),
+        ),
+    )
+
+
 def render_job(job: Job) -> HtmlElement:
     """A connect as it runs: the step, the sign-in link and code, the last lines."""
+    if job.step == "confirm":
+        return render_confirm(job)
     state = {"done": "conn-ok", "failed": "conn-error"}.get(job.step, "conn-checking")
     return h.Div(
         {"class": "card connect-job"},
@@ -658,7 +699,11 @@ def render_conn(c: Connection, jobs: dict[str, Job] | None = None) -> HtmlElemen
     )
     kind = _kind_of(c)
     job = (jobs or {}).get(kind) if kind else None
-    can_connect = kind and not (job and job.running) and c.status in ("error", "off", "unknown")
+    can_connect = (
+        kind
+        and not (job and (job.running or job.step == "confirm"))
+        and c.status in ("error", "off", "unknown")
+    )
     # Connect is yellow only when an agent needs this CLI and it is broken.
     urgent = c.status == "error" and bool(c.used_by)
     return h.Li(
@@ -725,15 +770,30 @@ def render_mcp_conn(c: Connection, jobs: dict[str, Job]) -> HtmlElement:
 EYE_NAMES = {"capsule": "Capsule", "pupil": "Pupils"}
 
 
-def render_agents(s: Settings, avatars: Avatars) -> HtmlElement:
+def render_agents(
+    s: Settings, avatars: Avatars, used: dict[str, Usage] | None = None
+) -> HtmlElement:
     """The agents, the lead first: the same order as in Chat."""
     agents = sorted(
         (a for a in s.agents.values() if not a.worker), key=lambda a: (not a.lead, a.name)
     )
+    used = used or {}
+    total = Usage(
+        sum(u.runs for u in used.values()),
+        sum(u.cost for u in used.values()),
+        sum(u.tokens for u in used.values()),
+    )
     return h.Div(
-        {"class": "agent-grid"},
-        data.on("mousemove", "app.eyes.follow(evt)", window=True, throttle="40ms"),
-        *[render_agent_card(a, avatars) for a in agents],
+        h.P(
+            {"class": "usage muted small"},
+            f"All agents today: {total.words()}",
+            f" · limit {s.daily.words()}" if s.daily.any else " · no daily limit for all agents",
+        ),
+        h.Div(
+            {"class": "agent-grid"},
+            data.on("mousemove", "app.eyes.follow(evt)", window=True, throttle="40ms"),
+            *[render_agent_card(a, avatars, used=used.get(a.name)) for a in agents],
+        ),
     )
 
 
@@ -781,7 +841,21 @@ def _pick(post: str, part: str, value: str, on: bool, label: str, mark: HtmlElem
     )
 
 
-def render_agent_card(a: Agent, avatars: Avatars, open_editor: bool = False) -> HtmlElement:
+def render_usage(a: Agent, used: Usage | None) -> HtmlElement:
+    """Today's runs (and cost and tokens, when the CLI reports them) against its limit."""
+    used = used or Usage()
+    paused = bool(budget.over(used, a.daily)) if a.daily.any else False
+    return h.P(
+        {"class": "usage muted small"},
+        badge("paused") if paused else None,
+        f"Today: {used.words()}",
+        f" · limit {a.daily.words()}" if a.daily.any else " · no daily limit",
+    )
+
+
+def render_agent_card(
+    a: Agent, avatars: Avatars, open_editor: bool = False, used: Usage | None = None
+) -> HtmlElement:
     look = avatars.look(a.name)
     custom = look != avatars.default(a.name)
     post = AVATAR.href(a.name)
@@ -807,6 +881,7 @@ def render_agent_card(a: Agent, avatars: Avatars, open_editor: bool = False) -> 
                     h.Span({"class": "chip"}, REPO_MODE.get(a.repo, a.repo)),
                     h.Span({"class": "chip"}, "✓ edits" if a.write else "read only"),
                 ),
+                render_usage(a, used),
             ),
         ),
         h.Div(

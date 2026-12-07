@@ -15,6 +15,8 @@ async def talk(proc: asyncio.subprocess.Process, req: RunRequest, hooks: Hooks) 
         return await acp.drive(proc, req, hooks)
     state = RunState()
     assert proc.stdin is not None and proc.stdout is not None
+    if hooks.sent is not None:
+        hooks.sent(req.prompt)
     with contextlib.suppress(BrokenPipeError, ConnectionResetError):
         proc.stdin.write(req.prompt.encode())  # on stdin: `ps` would show a command-line prompt
         await proc.stdin.drain()

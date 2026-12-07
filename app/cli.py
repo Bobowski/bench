@@ -243,11 +243,16 @@ def cmd_connect(a: argparse.Namespace) -> None:
     ws = Workspace(home())
     path = catalog.find(a.kind)
     if path is None:
-        print(f"Installing {known.title}: {known.install}")
+        print(f"{known.title} is not installed. Bench runs its official installer:\n")
+        print(f"  {known.install}\n")
+        if not a.yes and not _ask("Run it? (y/n)", "n").lower().startswith("y"):
+            raise CliError(f"not installed. Run the line above yourself, or see {known.docs}")
         subprocess.run(["bash", "-lc", known.install], check=False)
         path = catalog.find(a.kind)
         if path is None:
             raise CliError(f"{known.title} is not installed. See {known.docs}")
+        _audit("settings", f"install {a.kind}", known.install)
+    print(f"{known.title}: {path} ({catalog.version(path) or 'version unknown'})")
     try:
         name = provider_for(ws, a.kind, path)
         if a.use:
@@ -340,12 +345,23 @@ def cmd_doctor(a: argparse.Namespace) -> None:
 
     from stario import Relay
 
+    from app import system
     from app.connectors import Connections
     from app.workspace import Workspace
 
     ws = Workspace(home())
     if not ws.exists():
         raise CliError(f"no workspace at {home()}: run `bench setup`")
+    kind = system.kind()
+    print(f"This system: {system.NAMES[kind]}")
+    if kind == "other":
+        print("  Native Windows is not supported: run Bench in WSL.")
+    for c in system.checks(kind):
+        word = {"ok": "ok  ", "off": "off ", "warn": "WARN"}.get(c.status, c.status)
+        fix = f"  → {c.fix}" if c.fix else ""
+        print(f"  {word} {c.name:<22} {c.detail[:100]}{fix}")
+    if a.live:
+        return _doctor_live(ws)
     conns = Connections(ws, Relay(), auto_smoke=a.smoke)
     asyncio.run(conns.refresh())
     if a.smoke:
@@ -366,6 +382,94 @@ def cmd_doctor(a: argparse.Namespace) -> None:
         print("\n`bench doctor --smoke` also sends one test prompt to each provider in use.")
     if bad:
         raise CliError(f"{bad} problem(s) block your agents (FAIL with 'used by')")
+
+
+def _doctor_live(ws: Any) -> None:
+    """One real prompt to each provider an agent uses; every line both ways goes to a file
+    in the state folder, to compare with tests/fixtures/acp/."""
+    import asyncio
+    from datetime import datetime
+
+    from stario import Relay
+
+    from app.connectors import Connections
+
+    settings = ws.settings()
+    used = sorted({a.provider for a in settings.agents.values()})
+    folder = ws.state / "live"
+    folder.mkdir(parents=True, exist_ok=True)
+    conns = Connections(ws, Relay(), auto_smoke=False)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    failed = 0
+    print("\nLive check: one real prompt per provider in use")
+    for name in used:
+        p = settings.providers[name]
+        if p.kind == "fake":
+            continue
+        path = folder / f"{name}-{stamp}.jsonl"
+        status, detail = asyncio.run(conns.smoke(name, transcript=path))
+        failed += status != "ok"
+        print(f"  {'ok  ' if status == 'ok' else 'FAIL'} {name:<12} {detail[:120]}")
+        print(f"       transcript: {path}")
+    if failed:
+        raise CliError(f"{failed} provider(s) failed the live check (see the transcripts)")
+
+
+def cmd_service(a: argparse.Namespace) -> None:
+    """Run Bench in the background at login: launchd on macOS, a systemd user unit on Linux."""
+    from app import service
+
+    s = service.Service.here(home(), a.port or ENV.bench_port)
+    try:
+        if a.service_cmd == "install":
+            if not (home() / "bench.toml").exists():
+                raise CliError(f"no workspace at {home()}: run `bench setup` first")
+            if a.dry_run:
+                print(f"# {s.file}\n{s.content()}")
+                for argv in s.commands("install"):
+                    print("$ " + " ".join(argv))
+                return
+            for line in service.install(s):
+                print(line)
+            _audit("settings", "service installed", str(s.file))
+        elif a.service_cmd == "uninstall":
+            for line in service.uninstall(s):
+                print(line)
+            _audit("settings", "service removed", str(s.file))
+        else:
+            running, line = service.status(s)
+            print(line)
+            if not running:
+                raise CliError("the service does not run")
+    except service.ServiceError as e:
+        raise CliError(str(e)) from e
+
+
+def cmd_backup(a: argparse.Namespace) -> None:
+    """A .tar.gz of the workspace (no worktrees, no secrets; the database by online backup)."""
+    from app import backup
+
+    dest = Path(a.path).expanduser() if a.path else backup.default_path(home())
+    try:
+        path, count = backup.backup(home(), dest, _db_path())
+    except (backup.BackupError, OSError) as e:
+        raise CliError(f"no backup: {e}") from e
+    size = path.stat().st_size / 1024 / 1024
+    print(f"Backup: {path} ({count} files, {size:.1f} MB)")
+    print("Sign-ins and secrets are not in it: set them again after a restore.")
+    _audit("backup", str(path), f"{count} files")
+
+
+def cmd_restore(a: argparse.Namespace) -> None:
+    from app import backup
+
+    target = Path(a.to).expanduser() if a.to else home()
+    try:
+        count = backup.restore(Path(a.archive), target, a.force)
+    except (backup.BackupError, OSError, ValueError) as e:
+        raise CliError(f"not restored: {e}") from e
+    print(f"Restored {count} files into {target}.")
+    print("Next: `bench serve`; then set your secrets and sign-ins again in Settings.")
 
 
 def cmd_serve(a: argparse.Namespace) -> None:
@@ -1067,7 +1171,35 @@ def parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("doctor", help="check providers, tools and sources (no server needed)")
     s.add_argument("--smoke", action="store_true", help="also send one test prompt per provider")
+    s.add_argument(
+        "--live",
+        action="store_true",
+        help="one real prompt per provider in use; the transcripts go to .bench/live/",
+    )
     s.set_defaults(fn=cmd_doctor)
+
+    service = sub.add_parser(
+        "service", help="run Bench in the background at login (launchd, systemd)"
+    ).add_subparsers(dest="service_cmd", required=True)
+    s = service.add_parser("install", help="write the launchd agent or systemd unit and start it")
+    s.add_argument("--port")
+    s.add_argument("--dry-run", action="store_true", help="print the file, change nothing")
+    s.set_defaults(fn=cmd_service)
+    s = service.add_parser("uninstall", help="stop it and remove the file")
+    s.add_argument("--port")
+    s.set_defaults(fn=cmd_service)
+    s = service.add_parser("status", help="is it installed, does it run")
+    s.add_argument("--port")
+    s.set_defaults(fn=cmd_service)
+
+    s = sub.add_parser("backup", help="a .tar.gz of the workspace (no worktrees, no secrets)")
+    s.add_argument("path", nargs="?", help="a file or a folder (default: next to the workspace)")
+    s.set_defaults(fn=cmd_backup)
+    s = sub.add_parser("restore", help="unpack a backup into a new folder")
+    s.add_argument("archive")
+    s.add_argument("--to", help="the new workspace folder (default $BENCH_HOME or ~/Bench)")
+    s.add_argument("--force", action="store_true", help="unpack into a folder that is not empty")
+    s.set_defaults(fn=cmd_restore)
 
     s = sub.add_parser("serve", help="run the Bench server and the agents, under the supervisor")
     s.add_argument("--port")
@@ -1152,6 +1284,7 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("connect", help="install, sign in and test an agent CLI")
     s.add_argument("kind", choices=["copilot", "grok", "claude", "cursor"])
     s.add_argument("--use", action="store_true", help="make every agent use it")
+    s.add_argument("--yes", action="store_true", help="run the installer without asking")
     s.set_defaults(fn=cmd_connect)
 
     s = sub.add_parser("audit", help="permission decisions and what you did (--json, --csv)")

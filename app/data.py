@@ -22,7 +22,7 @@ from typing import cast
 from litewriter import LiteWriter, Tx
 from stario.json import dumps
 
-from app import audit
+from app import audit, budget
 
 CHAT = "chat"  # your chat with the lead
 ME = "me"  # your log
@@ -192,8 +192,8 @@ def schema(tx: Tx) -> None:
     # "Raise for today" on a budget: the extra runs and cost you allowed for one day.
     tx.execute(
         "CREATE TABLE IF NOT EXISTS budget_days (day TEXT NOT NULL, agent TEXT NOT NULL,"
-        " runs INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0,"
-        " tokens INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, agent))"
+        " raises INTEGER NOT NULL DEFAULT 0, paused INTEGER NOT NULL DEFAULT 0,"
+        " PRIMARY KEY (day, agent))"
     )
 
 
@@ -1231,8 +1231,8 @@ def add_approval(
     )
     # One bubble per place: it shows the question, then your answer under it.
     add_message(tx, thread, "ask", question, agent=agent, ref=approval_id)
-    if kind == "permission":
-        return approval_id
+    if kind in ("permission", "budget", "disk"):
+        return approval_id  # a budget or disk card lives in Needs you only
     if task_id is not None:
         set_task_status(tx, task_id, "waiting")
     if not is_talk(thread):
@@ -1258,6 +1258,11 @@ def answer_approval(tx: Tx, approval_id: int, answer: str, hold: int = 0) -> App
         return None
     if approval.kind == "permission":
         return approval  # the run that asked is still waiting: it reads the answer itself
+    if approval.kind == "budget":
+        budget.answer(tx, budget.who_of(approval.thread), answer)
+        return approval  # no agent hears it: the dispatcher starts the waiting runs
+    if approval.kind == "disk":
+        return approval  # the dispatcher checks the disk again
     audit.record(
         tx,
         "answer",
@@ -1546,6 +1551,20 @@ def delete_timer(tx: Tx, timer_id: int, by: str = "you") -> bool:
     if gone is not None:
         audit.record(tx, "timer", f"#{timer_id} deleted", actor=by)
     return gone is not None
+
+
+def purge_timers(tx: Tx) -> None:
+    """Timers deleted more than 7 days ago are gone for good."""
+    tx.execute("DELETE FROM timers WHERE deleted < datetime('now', :k)", k=KEEP_DELETED)
+
+
+def expire_card(tx: Tx, thread: str) -> None:
+    """A card that is no longer true (the disk has space again) leaves Needs you."""
+    tx.execute(
+        "UPDATE approvals SET status = 'expired', by = 'ended', answered = datetime('now')"
+        " WHERE thread = :t AND status = 'pending'",
+        t=thread,
+    )
 
 
 def restore_timer(tx: Tx, timer_id: int) -> bool:

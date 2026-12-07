@@ -35,7 +35,7 @@ from litewriter import LiteWriter, Tx
 from stario import App, Relay
 from stario.json import dumps
 
-from app import acp, audit, connectors, data, procs, repos, runner, vault
+from app import acp, audit, budget, connectors, data, housekeeping, procs, repos, runner, vault
 from app.accounts import Accounts, github_agent
 from app.config import agent_env
 from app.data import (
@@ -71,6 +71,7 @@ from app.supervisor_files import read_notes, write_request
 from app.workspace import Agent, Project, Provider, Settings, Workspace, WorkspaceError
 
 TAIL = 400  # live log lines kept per running run
+DISK = "disk"  # the place of the "disk is full" card (Needs you only)
 ROLLBACK = "(rollback)"  # the ref of an upgrades row that stands for your rollback
 # The one set of labels for a permission card, in the UI, the CLI and the docs.
 PERMIT_OPTIONS = ("Allow once", "Allow for this task", "Deny")
@@ -113,6 +114,9 @@ class Engine:
     notifier: Notifier | None = None
     allowed: set[tuple[str, str]] = field(default_factory=set)  # "Allow for this task"
     stopped: set[int] = field(default_factory=set)  # runs that you stopped or cancelled
+    budget_cards: set[tuple[str, str]] = field(default_factory=set)  # (day, who) being asked
+    min_free: int = housekeeping.MIN_FREE  # bytes free on the disk before runs pause
+    disk_asked: bool = False
     db_path: Path | None = None  # the database file, when it is not in .bench/
     line_limit: int = 16 * 1024 * 1024  # the longest line a CLI may print
     grace: float = 5.0  # seconds between TERM and KILL when Bench stops a run
@@ -128,7 +132,14 @@ class Engine:
 
     def start(self, app: App) -> None:
         app.create_task(self.dispatch_loop(app))
-        for step in (self.timers, self.drops, self.graph, self.github, self.notes):
+        for step in (
+            self.timers,
+            self.drops,
+            self.graph,
+            self.github,
+            self.notes,
+            self.housekeeping,
+        ):
             app.create_task(self._repeat(app, step))
 
     async def _repeat(self, app: App, step: Callable[[], Awaitable[float]]) -> None:
@@ -174,6 +185,8 @@ class Engine:
 
     def dispatch(self, app: App, settings: Settings) -> None:
         """Start a worker for each thread that may run now, oldest event first."""
+        if self.disk_full(app):
+            return  # no new run on a full disk; a card in Needs you says so
         for agent_name, thread in data.pending_threads(self.db):
             key = (agent_name, thread)
             if key in self.busy:
@@ -186,8 +199,92 @@ class Engine:
                 continue
             if agent is not None and not self._lock_free(settings, agent, thread):
                 continue
+            if agent is not None and self.over_budget(app, settings, agent):
+                continue  # its events wait in the inbox; a card in Needs you says why
             self.busy.add(key)
             app.create_task(self.thread_loop(app, agent_name, thread))
+
+    def disk_full(self, app: App) -> bool:
+        """True while the workspace's disk has less than `min_free` bytes free. The first
+        time, a card in Needs you; when space is back, the card goes and runs go on."""
+        free = housekeeping.free_bytes(self.ws.state)
+        pending = data.list_approvals(self.db, "pending", DISK)
+        if free >= self.min_free:
+            if pending:
+                app.create_task(self.db.write(data.expire_card, DISK))
+            return False
+        if not pending and not self.disk_asked:
+            self.disk_asked = True
+            question = (
+                f"The disk is almost full: {housekeeping.size_words(free)} free. New runs wait "
+                "until there is more space. Free some space; runs go on by themselves."
+            )
+
+            async def card() -> None:
+                try:
+                    await self.db.write(
+                        data.add_approval, "bench", DISK, question, ["Try again"], "disk"
+                    )
+                    self.ws.append_journal(_today(), f"{_clock()} {question}")
+                    if self.notifier is not None:
+                        await self.notifier.send("failed", "Disk full", question)
+                except OSError:
+                    pass  # the disk is too full for even this: the journal line may fail too
+                finally:
+                    self.disk_asked = False
+
+            app.create_task(card())
+        return True
+
+    async def housekeeping(self) -> float:
+        """Every hour: old run files go, the logs rotate, deleted timers older than 7 days go."""
+        settings = self.ws.settings()
+        gone = await asyncio.to_thread(
+            housekeeping.prune_runs, self.ws.runs_dir, settings.keep_runs
+        )
+        for name in ("server.log", "service.log"):
+            await asyncio.to_thread(housekeeping.rotate, self.ws.state / "logs" / name)
+        await self.db.write(data.purge_timers)
+        if gone:
+            self.ws.append_journal(
+                _today(), f"{_clock()} housekeeping: {gone} old run files removed"
+            )
+        return 3600.0
+
+    def over_budget(self, app: App, settings: Settings, agent: Agent) -> bool:
+        """True when a daily limit stops new runs of this agent. The first time today, a card
+        in Needs you asks you to raise the limit for today or keep the agent paused."""
+        who, why = budget.blocked(self.db, agent.name, agent.daily, settings.daily)
+        if not who:
+            return False
+        day = budget.today()
+        thread = budget.thread_of(who)
+        if (day, who) not in self.budget_cards and not budget.paused(self.db, day, who):
+            pending = data.list_approvals(self.db, "pending", thread)
+            if not pending:
+                self.budget_cards.add((day, who))
+                app.create_task(self._budget_card(settings, agent.name, who, why, thread))
+        return True
+
+    async def _budget_card(
+        self, settings: Settings, agent: str, who: str, why: str, thread: str
+    ) -> None:
+        whom = "All agents together" if who == budget.ALL else agent
+        question = f"{whom} reached the daily limit: {why}. New runs wait until tomorrow."
+        try:
+            await self.db.write(
+                data.add_approval,
+                settings.lead if who == budget.ALL else agent,
+                thread,
+                question,
+                [budget.RAISE, budget.KEEP],
+                "budget",
+            )
+            if self.notifier is not None:
+                await self.notifier.send("question", "Daily limit", question)
+        finally:
+            self.budget_cards.discard((budget.today(), who))
+        self.wake()
 
     def draining(self) -> bool:
         """The supervisor asks for a drain before it swaps the server: start no new run."""
@@ -221,6 +318,10 @@ class Engine:
             while not app.shutting_down and not self.draining():
                 if not data.has_pending(self.db, agent, thread):
                     break
+                settings = self.ws.settings()
+                spec = settings.agents.get(agent)
+                if spec is not None and self.over_budget(app, settings, spec):
+                    break  # the limit was hit by the last run: the rest waits
                 if not await self._hold_lock(agent, thread):
                     break  # another task holds the repo: the dispatcher tries again later
                 await self.run_thread(app, agent, thread)
@@ -267,7 +368,10 @@ class Engine:
             outcome = await self._execute(app, settings, agent, thread, task, events, run_id)
         except Exception as e:  # an OS error (a CLI that is not executable) must not leave
             # the run open forever: it fails like any other run
-            outcome = Outcome(False, "", "", None, f"Bench could not start the run: {e}")
+            why = f"Bench could not start the run: {e}"
+            if housekeeping.is_disk_full(e):
+                why = "The disk is full: Bench could not write the run's files. Free some space."
+            outcome = Outcome(False, "", "", None, why)
         finally:
             self.tails.pop(run_id, None)  # the run's log file has every line now
         if app.shutting_down:
@@ -738,7 +842,7 @@ class Engine:
         self._show(run_id, tail, f"waiting for you: {question}")
         self.wake()
         if self.notifier is not None:
-            await self.notifier.send("question", f"{req.agent.name} asks", question)
+            await self.notifier.send("question", f"{req.agent.name} asks", question, key=req.thread)
         waited, shutdown = 0.0, app.shutdown
         while waited < settings.ask_timeout and proc.returncode is None and not app.shutting_down:
             approval = data.get_approval(self.db, approval_id)
@@ -768,12 +872,16 @@ class Engine:
             return
         first = next((x for x in t.result.splitlines() if x.strip()), "").strip("# ")[:160]
         where = f"{t.project} · " if t.project else ""
-        if t.status == "failed":
-            await self.notifier.send("failed", f"#{t.id} failed: {t.title}", f"{where}{first}")
+        if t.status == "failed" and t.requested_by in ("you", "timer"):
+            await self.notifier.send(
+                "failed", f"#{t.id} failed: {t.title}", f"{where}{first}", key=f"task:{t.id}"
+            )
         elif t.requested_by in ("you", "timer"):
             p = await self.proof(t)
             extra = f" · {p.line()}" if not p.empty else ""
-            await self.notifier.send("done", f"#{t.id} done: {t.title}", f"{where}{first}{extra}")
+            await self.notifier.send(
+                "done", f"#{t.id} done: {t.title}", f"{where}{first}{extra}", key=f"task:{t.id}"
+            )
 
     def _run_text(self, run_id: int) -> str:
         """The raw output of a run (to find a pull request link the agent printed)."""
@@ -1033,6 +1141,8 @@ class Engine:
     async def timers(self) -> float:
         if await self.fire_due(datetime.now()):
             self.wake()
+        if self.notifier is not None:
+            await self.notifier.flush_due()  # a burst of notifications goes out as one
         return 20.0
 
     async def fire_due(self, now: datetime) -> int:
@@ -1042,11 +1152,17 @@ class Engine:
         for a in data.due_reminders(self.db, now.strftime("%Y-%m-%dT%H:%M")):
             await self.db.write(data.remind, a)
             if self.notifier is not None:
-                await self.notifier.send("done", "Reminder", a.text)
+                await self.notifier.send("reminder", "Reminder", a.text)
             fired += 1
         for timer in data.due_timers(self.db, stamp):
+            # The next time counts from now: a schedule missed while the machine slept fires
+            # once on wake, not once per missed slot, and the run says so.
             following = iso(next_time(timer.cron, now)) if timer.cron else None
             prompt = timer.prompt
+            late = missed(timer.cron, timer.next_due, now)
+            if late:
+                prompt += f"\n\n({late})"
+                self.ws.append_journal(_today(), f"{_clock()} timer #{timer.id}: {late}")
             if timer.cron:  # a repeating job keeps notes, so each run compares with the last
                 notes = f"memory/timers/{timer.id}.md"
                 prompt += (
@@ -1355,6 +1471,32 @@ class Engine:
         data.add_event(
             tx, task.agent, task_thread(task.id), f"upgrade.{status}", text, source="supervisor"
         )
+
+
+CATCH_UP = 120.0  # seconds: a timer this late was missed (asleep, or Bench was off)
+
+
+def missed(cron: str, due: str | None, now: datetime) -> str:
+    """A note for a timer that fires late, or ''. It counts the slots it missed."""
+    if not due:
+        return ""
+    try:
+        when = datetime.fromisoformat(due)
+    except ValueError:
+        return ""
+    if (now - when).total_seconds() < CATCH_UP:
+        return ""
+    slots, t = 1, when
+    while cron and slots < 1000:
+        t = next_time(cron, t)
+        if t > now:
+            break
+        slots += 1
+    extra = f"; {slots} times were missed, this one run stands for all of them" if slots > 1 else ""
+    return (
+        f"This run is late: it was due at {when.strftime('%Y-%m-%d %H:%M')} and the computer "
+        f"was asleep or Bench was off{extra}."
+    )
 
 
 def rules_of(req: RunRequest) -> dict[str, object]:

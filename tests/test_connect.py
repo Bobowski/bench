@@ -37,6 +37,7 @@ async def test_connect_signs_in_and_tests(home, monkeypatch, tmp_path):
     assert job.url == "https://github.com/login/device" and job.code == "ABCD-1234"
     assert "Signed in." in job.lines  # Bench pressed Enter for it
     assert ws.settings().providers["copilot"].command == str(cli)
+    assert job.version == "GitHub Copilot CLI 1.0.0" and job.version in job.detail
 
 
 async def test_a_missing_cli_that_will_not_install_fails_with_the_command(home, monkeypatch):
@@ -50,5 +51,8 @@ async def test_a_missing_cli_that_will_not_install_fails_with_the_command(home, 
     async def never(name: str) -> tuple[str, str]:
         raise AssertionError("no test without a CLI")
 
+    # nothing runs before your yes: the page shows the exact installer line
     await connect.connect(Workspace(home), "grok", job, never, lambda: None)
+    assert job.step == "confirm" and job.install == "exit 1" and not job.running
+    await connect.connect(Workspace(home), "grok", job, never, lambda: None, confirmed=True)
     assert job.step == "failed" and "Install it by hand: exit 1" in job.detail

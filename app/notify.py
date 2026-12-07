@@ -16,11 +16,13 @@ Four ways out, each optional (`[notify]` in bench.toml):
 import asyncio
 import platform
 import shutil
+import time
 from collections import deque
 
 import httpx
 from litewriter import LiteWriter, Tx
 
+from app.config import notify_allowed
 from app.workspace import Workspace, WorkspaceError
 
 NTFY_TIMEOUT = 10.0
@@ -71,28 +73,78 @@ def _add_notice(tx: Tx, kind: str, title: str, text: str) -> int:
     )
 
 
+PER_KEY = 120.0  # seconds: at most one notification per task (or chat) in this time
+BURST = 60.0  # seconds: what comes within this of the last one goes out as one group
+
+
 class Notifier:
     def __init__(self, ws: Workspace, db: LiteWriter | None = None) -> None:
         self.ws = ws
         self.db = db
-        self.sent: deque[tuple[str, str]] = deque(maxlen=20)  # the last few, for tests
+        self.sent: deque[tuple[str, str]] = deque(maxlen=20)  # what went out, for tests
         self.pushed: deque[str] = deque(maxlen=20)  # ntfy URLs Bench posted to, for tests
         self.transport: httpx.AsyncBaseTransport | None = None  # the tests' seam for ntfy
+        self.allowed = notify_allowed  # off under pytest and with BENCH_NOTIFY=0
+        self.last_key: dict[str, float] = {}
+        self.last_out = 0.0
+        self.held: list[tuple[str, str, str]] = []  # (kind, title, text) for the next group
+        self.flush_at = 0.0
 
     def wants(self, kind: str) -> bool:
         try:
             n = self.ws.settings().notify
         except WorkspaceError:
             return False
-        return kind in n.on
+        return kind == "test" or kind in n.on
 
-    async def send(self, kind: str, title: str, text: str) -> None:
+    async def send(self, kind: str, title: str, text: str, key: str = "") -> None:
+        """The one way out. `key` (a task or a chat) keeps it to one per PER_KEY seconds;
+        a burst goes out as one notification ("3 things need you")."""
         if not self.wants(kind):
             return
-        n = self.ws.settings().notify
-        self.sent.append((title, text))
+        now = time.monotonic()
+        if key and now - self.last_key.get(key, -PER_KEY) < PER_KEY:
+            return
+        if key:
+            self.last_key[key] = now
         if self.db is not None:
             await self.db.write(_add_notice, kind, title, text)  # the browser tab shows it
+        await self.flush_due()
+        if kind != "test" and now - self.last_out < BURST:
+            self.held.append((kind, title, text))
+            if not self.flush_at:
+                self.flush_at = self.last_out + BURST  # the scheduler's turn sends the group
+            return
+        self.last_out = now
+        await self._out(kind, title, text)
+
+    async def flush_due(self) -> None:
+        """Send the held group once its window is over (the scheduler calls this)."""
+        if self.held and time.monotonic() >= self.flush_at:
+            await self.flush()
+
+    async def flush(self) -> None:
+        """Send what came during a burst as one notification."""
+        held, self.held, self.flush_at = self.held, [], 0.0
+        if not held:
+            return
+        self.last_out = time.monotonic()
+        if len(held) == 1:
+            await self._out(*held[0])
+            return
+        kind = "question" if any(k == "question" for k, _, _ in held) else held[0][0]
+        titles = "; ".join(t for _, t, _ in held)[:300]
+        await self._out(kind, f"{len(held)} things need you", titles)
+
+    async def _out(self, kind: str, title: str, text: str) -> None:
+        """Desktop and phone. Nothing leaves under pytest or with BENCH_NOTIFY=0."""
+        self.sent.append((title, text))  # what would go out (the tests read it)
+        if not self.allowed():
+            return
+        try:
+            n = self.ws.settings().notify
+        except WorkspaceError:
+            return
         jobs = []
         if n.desktop:
             jobs.append(self._desktop(title, text))
@@ -102,7 +154,7 @@ class Notifier:
 
     async def _desktop(self, title: str, text: str) -> None:
         argv = desktop_command(title, text)
-        if argv is None:
+        if argv is None or not self.allowed():
             return
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -121,6 +173,8 @@ class Notifier:
         headers = {"Title": f"Bench: {title}"[:200].encode("ascii", "replace").decode()}
         if kind in ("question", "failed"):
             headers["Priority"] = "high"
+        if not self.allowed():
+            return
         try:
             async with httpx.AsyncClient(transport=self.transport, timeout=NTFY_TIMEOUT) as c:
                 await c.post(url, content=text[:1000].encode(), headers=headers)

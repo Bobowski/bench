@@ -32,15 +32,17 @@ class Job:
     """One connect, as the page shows it."""
 
     kind: str
-    step: str = "looking"  # looking | installing | testing | signing in | done | failed
+    step: str = "looking"  # looking | confirm | installing | testing | signing in | done | failed
     lines: deque[str] = field(default_factory=lambda: deque(maxlen=30))
     url: str = ""  # the sign-in page the CLI printed
     code: str = ""  # the one-time code it printed
     detail: str = ""
+    install: str = ""  # the installer line, shown before it runs
+    version: str = ""  # the CLI's version once it is there
 
     @property
     def running(self) -> bool:
-        return self.step not in ("done", "failed")
+        return self.step not in ("done", "failed", "confirm")
 
 
 def provider_for(ws: Workspace, kind: str, path: str) -> str:
@@ -124,8 +126,10 @@ async def connect(
     job: Job,
     test: Callable[[str], Awaitable[tuple[str, str]]],
     changed: Callable[[], None],
+    confirmed: bool = False,
 ) -> None:
-    """Find or install, add to bench.toml, test; sign in only when the test fails."""
+    """Find or install, add to bench.toml, test; sign in only when the test fails. A missing
+    CLI first shows its exact installer line and waits for your yes (`confirmed`)."""
     known = catalog.CATALOG[kind]
 
     def step(name: str, detail: str = "") -> None:
@@ -133,6 +137,10 @@ async def connect(
         changed()
 
     path = await asyncio.to_thread(catalog.find, kind)
+    job.install = known.install
+    if path is None and not confirmed:
+        step("confirm", f"{known.title} is not installed. Bench runs its official installer:")
+        return
     if path is None:
         step("installing", known.install)
         code = await run_in_pty(["bash", "-lc", known.install], job, changed, INSTALL_TIMEOUT)
@@ -141,6 +149,7 @@ async def connect(
             why = "the installer failed" if code else f"Bench cannot find `{known.command}`"
             step("failed", f"{why}. Install it by hand: {known.install}")
             return
+    job.version = await asyncio.to_thread(catalog.version, path)
     try:
         name = await asyncio.to_thread(provider_for, ws, kind, path)
     except WorkspaceError as e:
@@ -157,4 +166,5 @@ async def connect(
             return
         step("testing", "one test prompt")
         status, detail = await test(name)
-    step("done" if status == "ok" else "failed", detail)
+    shown = f"{detail} · {job.version}" if job.version else detail
+    step("done" if status == "ok" else "failed", shown)

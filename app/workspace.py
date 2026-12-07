@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from app.budget import Limit
 from app.config import PASS_ENV
 from app.keys import Keys
 
@@ -97,6 +98,7 @@ class Agent:
     fallback: str = ""  # the provider that takes over when this one is at its limit or down
     skills: tuple[str, ...] = ()  # the skills it sees; empty: all of them
     fetch: tuple[str, ...] = ()  # web hosts it may fetch without asking (exact host names)
+    daily: Limit = field(default_factory=Limit)  # daily_runs, daily_cost, daily_tokens
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +122,9 @@ class NotifySettings:
     tab, and an optional ntfy URL for your phone (no default: you pick the topic)."""
 
     desktop: bool = True
-    on: tuple[str, ...] = ("question", "failed", "done")
+    # Only what needs you: questions and permission cards, failures of what you asked for,
+    # your reminders. Add "done" for finished work.
+    on: tuple[str, ...] = ("question", "failed", "reminder")
     ntfy: str = ""
 
 
@@ -194,6 +198,8 @@ class Settings:
     notify: NotifySettings = field(default_factory=NotifySettings)
     self_: SelfSettings = field(default_factory=SelfSettings)
     accounts: AccountSettings = field(default_factory=AccountSettings)
+    daily: Limit = field(default_factory=Limit)  # [bench] daily_*: all agents together
+    keep_runs: float = 30 * 86400.0  # [bench] keep_runs: run logs older than this go
 
     @property
     def projects(self) -> dict[str, Project]:
@@ -269,6 +275,7 @@ def _parse_settings(raw: dict[str, Any]) -> Settings:
             fallback=_fallback(a.get("fallback", ""), f"agents.{name}", providers),
             skills=_strs(a.get("skills", []), f"agents.{name}.skills"),
             fetch=tuple(h.lower() for h in _strs(a.get("fetch", []), f"agents.{name}.fetch")),
+            daily=_limit(a, f"agents.{name}"),
         )
     if lead not in agents:
         raise WorkspaceError(f"bench.lead = {lead!r}, but there is no [agents.{lead}]")
@@ -333,6 +340,8 @@ def _parse_settings(raw: dict[str, Any]) -> Settings:
         dictation=dictation,
         pass_env=_strs(base["pass_env"], "bench.pass_env") if "pass_env" in base else PASS_ENV,
         notify=_notify_settings(_table(raw, "notify")),
+        daily=_limit(base, "bench"),
+        keep_runs=parse_duration(str(base.get("keep_runs", "30d"))),
     )
 
 
@@ -372,6 +381,7 @@ def _worker(raw: dict[str, Any], default_provider: str, providers: dict[str, Pro
         fallback=_fallback(raw.get("fallback", ""), "worker", providers),
         push=bool(raw.get("push", False)),
         fetch=tuple(h.lower() for h in _strs(raw.get("fetch", []), "worker.fetch")),
+        daily=_limit(raw, "worker"),
     )
 
 
@@ -405,6 +415,21 @@ def _repo_mode(value: object, name: str) -> str:
     if mode not in ("worktree", "lock", "shared"):
         raise WorkspaceError(f"agents.{name}.repo must be worktree, lock or shared")
     return mode
+
+
+def _limit(raw: dict[str, Any], where: str) -> Limit:
+    """daily_runs, daily_cost (in the CLI's currency, USD), daily_tokens; 0 = no limit."""
+    try:
+        limit = Limit(
+            int(raw.get("daily_runs", 0)),
+            float(raw.get("daily_cost", 0)),
+            int(raw.get("daily_tokens", 0)),
+        )
+    except (TypeError, ValueError) as e:
+        raise WorkspaceError(f"{where}.daily_*: a number ({e})") from e
+    if limit.runs < 0 or limit.cost < 0 or limit.tokens < 0:
+        raise WorkspaceError(f"{where}.daily_*: 0 or more")
+    return limit
 
 
 def _notify_settings(raw: dict[str, Any]) -> NotifySettings:

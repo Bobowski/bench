@@ -23,6 +23,7 @@ import re
 import shutil
 import time
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -435,8 +436,9 @@ class Connections:
     jobs: dict[str, Job] = field(default_factory=dict)  # Connect: install, sign in, test
     accounts: Accounts | None = None  # Bench's own MCP sign-ins
 
-    async def connect(self, kind: str) -> None:
-        """Install (when missing), add, sign in and test one agent CLI; the page follows."""
+    async def connect(self, kind: str, confirmed: bool = False) -> None:
+        """Install (after your yes, when missing), add, sign in and test one agent CLI; the
+        page follows."""
         if kind not in CATALOG or ((job := self.jobs.get(kind)) and job.running):
             return
         job = self.jobs[kind] = Job(kind)
@@ -444,8 +446,15 @@ class Connections:
         def changed() -> None:
             self.relay.publish("connections", "connect")
 
-        await connect_cli(self.ws, kind, job, self.smoke, changed)
-        await self.refresh()
+        await connect_cli(self.ws, kind, job, self.smoke, changed, confirmed)
+        if job.step != "confirm":
+            await self.refresh()
+
+    def cancel_connect(self, kind: str) -> None:
+        job = self.jobs.get(kind)
+        if job is not None and job.step == "confirm":
+            del self.jobs[kind]
+            self.relay.publish("connections", "connect")
 
     # Smoke tests: one real run per provider, kept in .bench/smoke.json -------------
 
@@ -463,8 +472,9 @@ class Connections:
             return ""
         return conn.detail
 
-    async def smoke(self, name: str) -> tuple[str, str]:
-        """Run the provider once with a tiny prompt: installed, signed in, allowed to answer."""
+    async def smoke(self, name: str, transcript: Path | None = None) -> tuple[str, str]:
+        """Run the provider once with a tiny prompt: installed, signed in, allowed to answer.
+        With `transcript`, every line both ways goes to that file (`bench doctor --live`)."""
         from app import runner
         from app.acp import Hooks
         from app.providers import RunRequest, command
@@ -502,13 +512,25 @@ class Connections:
                 if p.kind == "claude"
                 else asyncio.subprocess.DEVNULL,
             )
-            hooks = Hooks(lines.append, lambda _line: None, never)
+            log = transcript.open("a") if transcript is not None else None
+
+            def keep(way: str) -> Callable[[str], None]:
+                def write(line: str) -> None:
+                    if log is not None:
+                        log.write(dumps({"at": time.time(), "way": way, "line": line}) + "\n")
+
+                return write
+
+            hooks = Hooks(lines.append, keep("in"), never, keep("out") if log else None)
             try:
                 state = await asyncio.wait_for(runner.talk(proc, req, hooks), 120)
                 await proc.wait()
             except TimeoutError:
                 proc.kill()
                 return "error", "no answer within 2 min"
+            finally:
+                if log is not None:
+                    log.close()
         except OSError as e:
             return "error", str(e)
         finally:

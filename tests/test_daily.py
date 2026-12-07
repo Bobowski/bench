@@ -1,6 +1,8 @@
 """Pass 3: undo a cancel or a delete, notifications beyond macOS, Linux and WSL, and the
 Connections page order."""
 
+import asyncio
+
 import httpx
 from stario.markup import render
 
@@ -89,12 +91,14 @@ async def test_ntfy_gets_a_push_only_when_you_set_the_url(home):
 
     n = Notifier(ws)
     n.transport = httpx.MockTransport(answer)
+    n.allowed = lambda: True  # the ntfy seam only; the desktop is off below
     await n.send("failed", "#3 failed: Deploy", "not signed in")
     assert not got  # no default topic
     toml = (home / "bench.toml").read_text()
     (home / "bench.toml").write_text(
         toml + '\n[notify]\ndesktop = false\nntfy = "https://ntfy.sh/bench-test-topic"\n'
     )
+    n.last_out = 0.0  # a new burst window
     await n.send("failed", "#3 failed: Deploy", "not signed in")
     assert len(got) == 1 and str(got[0].url) == "https://ntfy.sh/bench-test-topic"
     assert got[0].headers["Title"] == "Bench: #3 failed: Deploy"
@@ -111,6 +115,43 @@ def test_ntfy_must_be_https(home):
     )
     with pytest.raises(WorkspaceError, match="https"):
         Workspace(home).settings()
+
+
+async def test_the_notifier_never_runs_a_program_under_pytest(home, monkeypatch):
+    import asyncio
+
+    async def boom(*args, **kwargs):
+        raise AssertionError(f"a notification ran a program: {args}")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", boom)
+    monkeypatch.delenv("BENCH_NOTIFY")  # even without the fixture: pytest itself is enough
+    n = Notifier(Workspace(home))
+    await n.send("question", "github asks", "May I?")
+    await n.send("test", "Bench", "Notifications work.")
+    assert n.sent  # it would have gone out
+    assert not notify.notify_allowed()
+
+
+async def test_calm_by_default_one_per_task_and_bursts_grouped(home, monkeypatch):
+    n = Notifier(Workspace(home))
+    out: list[tuple[str, str, str]] = []
+
+    async def keep(kind, title, text):
+        out.append((kind, title, text))
+
+    monkeypatch.setattr(n, "_out", keep)
+    await n.send("done", "#1 done", "x", key="task:1")  # not on by default
+    await n.send("failed", "#2 failed", "x", key="task:2")
+    await n.send("failed", "#2 failed again", "x", key="task:2")  # same task: skipped
+    assert [t for _, t, _ in out] == ["#2 failed"]
+    monkeypatch.setattr(notify, "BURST", 0.2)
+    n.last_out = 0.0
+    await n.send("question", "a asks", "x", key="t:a")
+    await n.send("question", "b asks", "x", key="t:b")
+    await n.send("question", "c asks", "x", key="t:c")
+    await asyncio.sleep(0.4)
+    await n.flush_due()
+    assert out[-2][1] == "a asks" and out[-1][1] == "2 things need you"
 
 
 def test_the_desktop_command_per_system(monkeypatch):

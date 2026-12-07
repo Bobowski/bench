@@ -39,6 +39,7 @@ class Hooks:
     show: Callable[[str], None]  # a short line for the live log
     record: Callable[[str], None]  # a raw line for the run file (`.bench/runs/<id>.jsonl`)
     permit: Callable[[dict[str, Any]], Awaitable[bool]]  # may the agent use this tool?
+    sent: Callable[[str], None] | None = None  # each line Bench sends (`bench doctor --live`)
 
 
 def _d(value: object) -> dict[str, Any]:
@@ -68,7 +69,10 @@ class Client:
 
     async def send(self, msg: dict[str, Any]) -> None:
         assert self.proc.stdin is not None
-        self.proc.stdin.write((dumps({"jsonrpc": "2.0", **msg}) + "\n").encode())
+        line = dumps({"jsonrpc": "2.0", **msg})
+        if self.hooks.sent is not None:
+            self.hooks.sent(line)
+        self.proc.stdin.write((line + "\n").encode())
         with contextlib.suppress(ConnectionResetError, BrokenPipeError):
             await self.proc.stdin.drain()
 

@@ -62,6 +62,14 @@ class Config:
         return config
 
 
+def notify_allowed() -> bool:
+    """False under pytest or with BENCH_NOTIFY=0: no desktop or phone notification goes out
+    (the tests and scratch servers must never reach the owner's screen)."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    return os.environ.get("BENCH_NOTIFY", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
 def child_env() -> dict[str, str]:
     """Bench's own environment, for the processes Bench itself runs (the server, git, gh)."""
     return dict(os.environ)

@@ -634,7 +634,7 @@ class Api:
         approval_id = await self.db.write(data.add_approval, agent, thread, question, options)
         self.engine.wake()
         if self.engine.notifier is not None:
-            await self.engine.notifier.send("question", f"{agent} asks", question)
+            await self.engine.notifier.send("question", f"{agent} asks", question, key=thread)
         reply(
             w,
             {

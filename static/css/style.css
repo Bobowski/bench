@@ -743,6 +743,7 @@ pre.viewer { white-space: pre-wrap; }
 .audit-filters { margin: var(--s3) 0; }
 .audit-what { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 .deleted-timers { margin-top: var(--s5); }
+.usage { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); margin: var(--s2) 0 0; }
 .rows.dense { margin: 0 0 var(--s3); font-size: var(--t-sm); }
 .rows.dense li { padding: var(--s1) 0; border-bottom: var(--hair) solid var(--line); display: flex; gap: var(--s2); align-items: baseline; overflow: hidden; }
 .rows.dense code { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

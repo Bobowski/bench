@@ -14,6 +14,12 @@ from app.workspace import Workspace, init_workspace
 
 
 @pytest.fixture(autouse=True)
+def no_notifications(monkeypatch):
+    """No test ever reaches the owner's desktop or phone (app/notify.py checks it too)."""
+    monkeypatch.setenv("BENCH_NOTIFY", "0")
+
+
+@pytest.fixture(autouse=True)
 def private_store(tmp_path, monkeypatch):
     """The tests never touch the real keychain or ~/.local/state."""
     monkeypatch.setenv("BENCH_KEYRING", "0")
