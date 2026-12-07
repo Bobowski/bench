@@ -5,6 +5,7 @@ that followed, and the decision in decisions.md.
 """
 
 import asyncio
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ KINDS = {
 FILE_TYPES = (".md", ".txt", ".csv", ".vtt")
 
 
+SKIP_DIRS = ("node_modules", "__pycache__", "venv", "site-packages", "target", "dist", "build")
 MAX_INDEXED = 400_000  # characters of one file that go into the index
 
 
@@ -39,14 +41,24 @@ def scan_files(
     Not hidden folders, not drop/ (its files are cards already)."""
     changed: list[tuple[str, float, str, str]] = []
     seen: set[str] = set()
-    for path in sorted(home.rglob("*")):
+    found: list[Path] = []
+    for folder, dirs, files in os.walk(home):
+        # Never walk into hidden folders (.bench with its worktrees and releases, .git),
+        # dependencies, or drop/: a search must not read every checkout on the disk.
+        top = Path(folder) == home
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if not d.startswith(".") and d not in SKIP_DIRS and not (top and d == "drop")
+        )
+        found += [
+            Path(folder) / f
+            for f in files
+            if not f.startswith(".") and Path(f).suffix.lower() in FILE_TYPES
+        ]
+    for path in sorted(found):
         rel = path.relative_to(home)
-        if (
-            path.suffix.lower() not in FILE_TYPES
-            or any(p.startswith(".") for p in rel.parts)
-            or rel.parts[0] == "drop"
-            or not path.is_file()
-        ):
+        if not path.is_file():
             continue
         key = rel.as_posix()
         seen.add(key)

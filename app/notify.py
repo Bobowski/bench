@@ -98,23 +98,26 @@ class Notifier:
         return kind == "test" or kind in n.on
 
     async def send(self, kind: str, title: str, text: str, key: str = "") -> None:
-        """The one way out. `key` (a task or a chat) keeps it to one per PER_KEY seconds;
-        a burst goes out as one notification ("3 things need you")."""
+        """The one way out. Nothing is dropped: a second notice for the same `key` (a task or
+        a chat) within PER_KEY seconds, and what comes in a burst, wait for the next group
+        ("3 things need you"). The open browser tab gets each one at once."""
         if not self.wants(kind):
             return
         now = time.monotonic()
-        if key and now - self.last_key.get(key, -PER_KEY) < PER_KEY:
-            return
-        if key:
-            self.last_key[key] = now
+        again = bool(key) and now - self.last_key.get(key, -PER_KEY) < PER_KEY
         if self.db is not None:
             await self.db.write(_add_notice, kind, title, text)  # the browser tab shows it
         await self.flush_due()
-        if kind != "test" and now - self.last_out < BURST:
+        if kind != "test" and (again or now - self.last_out < BURST):
             self.held.append((kind, title, text))
-            if not self.flush_at:
-                self.flush_at = self.last_out + BURST  # the scheduler's turn sends the group
+            due = self.last_key[key] + PER_KEY if again else self.last_out + BURST
+            # The scheduler's turn sends the group, at the earliest time one of them may go.
+            self.flush_at = min(self.flush_at, due) if self.flush_at else due
             return
+        if key:
+            self.last_key[key] = now
+            if len(self.last_key) > 500:  # old keys: their window is long over
+                self.last_key = {k: t for k, t in self.last_key.items() if now - t < PER_KEY}
         self.last_out = now
         await self._out(kind, title, text)
 

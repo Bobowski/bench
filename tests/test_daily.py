@@ -142,8 +142,9 @@ async def test_calm_by_default_one_per_task_and_bursts_grouped(home, monkeypatch
     monkeypatch.setattr(n, "_out", keep)
     await n.send("done", "#1 done", "x", key="task:1")  # not on by default
     await n.send("failed", "#2 failed", "x", key="task:2")
-    await n.send("failed", "#2 failed again", "x", key="task:2")  # same task: skipped
+    await n.send("failed", "#2 failed again", "x", key="task:2")  # same task: it waits
     assert [t for _, t, _ in out] == ["#2 failed"]
+    assert [t for _, t, _ in n.held] == ["#2 failed again"]  # held for the next group, not lost
     monkeypatch.setattr(notify, "BURST", 0.2)
     n.last_out = 0.0
     await n.send("question", "a asks", "x", key="t:a")
@@ -151,7 +152,8 @@ async def test_calm_by_default_one_per_task_and_bursts_grouped(home, monkeypatch
     await n.send("question", "c asks", "x", key="t:c")
     await asyncio.sleep(0.4)
     await n.flush_due()
-    assert out[-2][1] == "a asks" and out[-1][1] == "2 things need you"
+    assert out[-2][1] == "a asks" and out[-1][1] == "3 things need you"
+    assert "#2 failed again" in out[-1][2] and not n.held
 
 
 def test_the_desktop_command_per_system(monkeypatch):
@@ -227,3 +229,61 @@ async def test_search_finds_run_logs_and_workspace_files_with_filters(live, home
     gone = (await live.get(SEARCH.href(query={"q": "zebrafish", "kind": "file"}))).text
     assert "notes.md" not in gone
     assert not await check(live, SEARCH.href(query={"q": "zebrafish"}))
+
+
+def test_the_file_scan_never_walks_hidden_or_dependency_folders(home, monkeypatch):
+    """A search reads the workspace's notes, not every checkout under .bench/worktrees."""
+    import os
+
+    from app.pages.search import scan_files
+
+    for rel in (
+        ".bench/worktrees/acme/1-x/README.md",
+        ".bench/releases/abc/notes.md",
+        "projects/acme/node_modules/pkg/README.md",
+        "projects/acme/.git/description.md",
+        "drop/in.md",
+        "projects/acme/notes/kept.md",
+    ):
+        (home / rel).parent.mkdir(parents=True, exist_ok=True)
+        (home / rel).write_text("# words\n")
+    walked: list[str] = []
+    real = os.walk
+
+    def spy(top):
+        for folder, dirs, files in real(top):
+            walked.append(os.path.relpath(folder, top))
+            yield folder, dirs, files
+
+    monkeypatch.setattr(os, "walk", spy)
+    changed, gone = scan_files(home, {"old/gone.md": 1.0})
+    names = [c[0] for c in changed]
+    assert "projects/acme/notes/kept.md" in names and gone == ["old/gone.md"]
+    assert not [n for n in names if n.startswith((".", "drop/")) or "node_modules" in n]
+    assert not [w for w in walked if w.split(os.sep)[0] in (".bench", "drop")]
+    assert not [w for w in walked if "node_modules" in w or ".git" in w.split(os.sep)]
+
+
+async def test_the_index_takes_a_row_out_by_its_rowid(home):
+    """A run or a file that is indexed again replaces its old row (no second copy), and the
+    side table knows where each one is."""
+    from litewriter import LiteWriter
+
+    from app import data
+
+    async with LiteWriter(home / ".bench" / "bench.sqlite3", schema=data.schema) as db:
+        await db.write(data.index_run, 7, "lead", "", "first words")
+        await db.write(data.index_run, 7, "lead", "", "second words")
+        await db.write(data.index_files, [("memory/a.md", 1.0, "", "alpha")], [])
+        await db.write(data.index_files, [("memory/a.md", 2.0, "", "beta")], [])
+        task_id = await db.write(data.add_task, "github", "Title", "brief words")
+        await db.write(data.set_task_status, task_id, "done", "result words")
+        assert [h.ref for h in data.search(db, "second")] == [7]
+        assert not data.search(db, "first") and not data.search(db, "alpha")
+        assert [h.title for h in data.search(db, "beta")] == ["memory/a.md"]
+        assert len(data.search(db, "brief", kind="task")) == 1  # one row, not two
+        assert len(data.search(db, "result", kind="task")) == 1
+        await db.write(data.index_files, [], ["memory/a.md"])
+        assert not data.search(db, "beta")
+        kinds = db.query("SELECT kind FROM search_rows ORDER BY kind", str)
+        assert kinds == ["run", "task"]

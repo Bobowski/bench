@@ -51,7 +51,7 @@ from app.data import (
 from app.graph import GraphClient, GraphError
 from app.mcpaccess import Redactor, claude_config, write_claude_config
 from app.notify import Notifier
-from app.prompts import NO_REPLY, RunContext, build, is_external
+from app.prompts import NO_REPLY, RunContext, build, external_block, is_external
 from app.proof import PR_URL, Proof, Proofs, diff_for
 from app.providers import (
     RunRequest,
@@ -114,6 +114,7 @@ class Engine:
     notifier: Notifier | None = None
     allowed: set[tuple[str, str]] = field(default_factory=set)  # "Allow for this task"
     stopped: set[int] = field(default_factory=set)  # runs that you stopped or cancelled
+    redactors: dict[int, Redactor] = field(default_factory=dict)  # by run: its tokens
     budget_cards: set[tuple[str, str]] = field(default_factory=set)  # (day, who) being asked
     min_free: int = housekeeping.MIN_FREE  # bytes free on the disk before runs pause
     disk_asked: bool = False
@@ -701,6 +702,7 @@ class Engine:
             req.agent.name,
             task.id if task else None,
             req.thread,
+            req.scope.quarantine,
         )
         env = self._env(req, run_id, task, settings.pass_env, token) | extra_env
         # Every token this run holds: no line Bench records or shows may carry one.
@@ -711,6 +713,7 @@ class Engine:
             *extra_env.values(),
             *(self.accounts.known_tokens() if self.accounts is not None else []),
         )
+        self.redactors[run_id] = redact  # a token the run gets later joins it (learn_token)
         if given:
             await self.db.write(data.mark_secret_uses, sorted(given), req.agent.name)
         try:
@@ -769,6 +772,7 @@ class Engine:
                 return Outcome(False, state.answer(), state.session_id, proc.returncode, why[:2000])
         finally:
             self.procs.pop(run_id, None)
+            self.redactors.pop(run_id, None)
             await self.db.write(data.drop_run_token, digest)  # the run's token ends with it
             raw.close()
             await self.db.write(data.expire_permissions, req.thread)
@@ -927,6 +931,11 @@ class Engine:
     def _show(self, run_id: int, tail: deque[str], line: str) -> None:
         tail.append(line)
         self.relay.publish(f"run.{run_id}", line)
+
+    def learn_token(self, run_id: int | None, token: str) -> None:
+        """A run got a fresh token in mid-run (`bench mcp-token`): redact it from now on."""
+        if run_id is not None and token and (redact := self.redactors.get(run_id)) is not None:
+            redact.add(token)
 
     def stop_run(self, run_id: int) -> bool:
         """Stop a run: TERM to the CLI's process group now, KILL after the grace period."""
@@ -1109,8 +1118,22 @@ class Engine:
                 agent=task.agent,
             )
             return
+        # A task that read outside content: its result is outside content for whoever asked.
+        tainted = [
+            t
+            for t in (data.batch_tasks(tx, task) if task.batch else [task])
+            if data.thread_saw_external(tx, t.agent, task_thread(t.id))
+        ]
+        if tainted:
+            result = external_block(f"task-{task.id}", result)
         event_id = data.add_event(
-            tx, task.requested_by, thread, kind, f"{head}\n\n{result}", source=task.agent
+            tx,
+            task.requested_by,
+            thread,
+            kind,
+            f"{head}\n\n{result}",
+            source=task.agent,
+            external=bool(tainted),
         )
         if parent is not None and event_id is not None and thread == task_thread(parent.id):
             self._retry_gate(tx, parent, event_id)
@@ -1198,6 +1221,7 @@ class Engine:
                         prompt,
                         source="timer",
                         dedupe=f"timer:{timer.id}:{stamp}",
+                        external=bool(timer.external),
                     )
                 else:
                     data.add_task(
@@ -1207,6 +1231,7 @@ class Engine:
                         prompt,
                         project=settings.project_of(timer.agent),
                         requested_by=settings.lead,
+                        external=bool(timer.external),
                     )
 
             await self.db.write(fire)

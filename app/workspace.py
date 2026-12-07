@@ -18,6 +18,7 @@
 ```
 """
 
+import contextlib
 import re
 import secrets
 import shutil
@@ -687,6 +688,20 @@ class Workspace:
                 "<!-- The agent keeps this list: done, next, blocked. -->\n"
             )
         return path
+
+
+def private_state(state: Path) -> None:
+    """`.bench/` holds your chats, the run logs and the database: only you read it (0700; the
+    database and the logs 0600). Agents run as you, so this is about other users of the
+    machine."""
+    state.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        state.chmod(0o700)
+    for pattern in ("bench.sqlite3*", "logs/*", "*.json"):
+        for path in state.glob(pattern):
+            with contextlib.suppress(OSError):
+                if path.is_file():
+                    path.chmod(0o600)
 
 
 def init_workspace(home: Path, force: bool = False) -> list[str]:

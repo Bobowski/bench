@@ -4,8 +4,14 @@
 - Linux (and WSL with systemd): a systemd user unit, `~/.config/systemd/user/bench-<id>.service`.
 
 Both run `bench serve --no-open` for one workspace (`<id>` is a short hash of its path), start
-it again when it stops, and write its output to `<workspace>/.bench/logs/service.log`. The
+it again when it fails, and write its output to `<workspace>/.bench/logs/service.log`. The
 Settings page shows the server's own log in `.bench/logs/server.log`.
+
+The unit carries what the server needs from your shell when you install it: the proxy and
+certificate variables (README "Behind a corporate proxy") and where the private store is
+(`KEEP_ENV`). A proxy URL may hold a password, so the file is written 0600. `BENCH_SERVICE=1`
+makes `bench serve` exit 0 when another Bench already holds the workspace, so launchd and
+systemd do not start it again in a loop.
 """
 
 import hashlib
@@ -19,6 +25,24 @@ from pathlib import Path
 
 from app import system
 from app.config import child_env
+from app.keys import write_private
+
+# Variables of your shell that the service needs too, when they are set.
+KEEP_ENV = (
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "UV_NATIVE_TLS",
+    "BENCH_KEYRING",
+    "BENCH_STATE_ROOT",
+    "XDG_STATE_HOME",
+)
 
 
 class ServiceError(Exception):
@@ -33,18 +57,21 @@ class Service:
     os_kind: str  # macos | linux | wsl
     bench: tuple[str, ...]  # the command that runs `bench`
     path_env: str = ""
+    keep_env: tuple[tuple[str, str], ...] = ()  # (name, value) of KEEP_ENV that are set
 
     @classmethod
     def here(cls, home: Path, port: str) -> Service:
         found = shutil.which("bench")
         bench = (found,) if found else (sys.executable, "-m", "app.cli")
+        env = child_env()
         return cls(
             home.expanduser().resolve(),
             port,
             Path.home(),
             system.kind(),
             bench,
-            child_env().get("PATH", "/usr/bin:/bin"),
+            env.get("PATH", "/usr/bin:/bin"),
+            tuple((k, env[k]) for k in KEEP_ENV if env.get(k)),
         )
 
     @property
@@ -77,7 +104,13 @@ class Service:
 
     def content(self) -> str:
         """The launchd plist or the systemd unit, as text."""
-        env = {"BENCH_HOME": str(self.home), "BENCH_PORT": self.port, "PATH": self.path_env}
+        env = {
+            "BENCH_HOME": str(self.home),
+            "BENCH_PORT": self.port,
+            "PATH": self.path_env,
+            "BENCH_SERVICE": "1",
+            **dict(self.keep_env),
+        }
         if self.os_kind == "macos":
             plist = {
                 "Label": self.label,
@@ -86,27 +119,28 @@ class Service:
                 "WorkingDirectory": str(self.home),
                 "RunAtLoad": True,
                 "KeepAlive": {"SuccessfulExit": False},
-                "ThrottleInterval": 10,
+                "ThrottleInterval": 60,
                 "StandardOutPath": str(self.log),
                 "StandardErrorPath": str(self.log),
                 "ProcessType": "Interactive",
             }
             return plistlib.dumps(plist).decode()
-        command = " ".join(_quote(a) for a in self.argv)
+        command = " ".join(_quote(_unit(a)) for a in self.argv)
+        home, log = _unit(str(self.home)), _unit(str(self.log))
         lines = [
             "[Unit]",
-            f"Description=Bench for {self.home}",
+            f"Description=Bench for {home}",
             "After=network-online.target",
             "",
             "[Service]",
             "Type=simple",
             f"ExecStart={command}",
-            f"WorkingDirectory={self.home}",
-            *[f'Environment="{k}={v}"' for k, v in env.items()],
+            f"WorkingDirectory={home}",
+            *[f'Environment="{k}={_unit(v)}"' for k, v in env.items()],
             "Restart=on-failure",
-            "RestartSec=10",
-            f"StandardOutput=append:{self.log}",
-            f"StandardError=append:{self.log}",
+            "RestartSec=60",
+            f"StandardOutput=append:{log}",
+            f"StandardError=append:{log}",
             "",
             "[Install]",
             "WantedBy=default.target",
@@ -132,6 +166,11 @@ class Service:
             "uninstall": [["systemctl", "--user", "disable", "--now", self.unit]],
             "status": [["systemctl", "--user", "is-active", self.unit]],
         }[action]
+
+
+def _unit(text: str) -> str:
+    """A value in a systemd unit: `%` starts a specifier there, `%%` is a plain percent."""
+    return text.replace("%", "%%")
 
 
 def _quote(arg: str) -> str:
@@ -160,7 +199,7 @@ def install(s: Service, runner=run) -> list[str]:
     if s.file.exists():
         for argv in s.commands("uninstall"):
             runner(argv)  # a reinstall replaces the old one
-    s.file.write_text(s.content())
+    write_private(s.file, s.content())  # 0600: a proxy URL may hold a password
     out.append(f"wrote {s.file}")
     for argv in s.commands("install"):
         code, text = runner(argv)

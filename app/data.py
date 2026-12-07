@@ -149,6 +149,9 @@ def schema(tx: Tx) -> None:
         " created TEXT NOT NULL DEFAULT (datetime('now')))"
     )
     tx.execute("DELETE FROM run_tokens")  # a new server: no run of the old one is good any more
+    # A run in quarantine: what it hands out (tasks, timers, its result) is outside content too.
+    _add_column(tx, "run_tokens", "quarantine", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(tx, "timers", "external", "INTEGER NOT NULL DEFAULT 0")
     # A browser that `bench open` let in; the cookie holds the id, the table its SHA-256.
     tx.execute(
         "CREATE TABLE IF NOT EXISTS web_sessions (hash TEXT PRIMARY KEY,"
@@ -257,17 +260,36 @@ def _search_schema(tx: Tx) -> None:
         " INSERT INTO search (kind, ref, project, title, body) VALUES"
         " ('item', new.id, new.project, new.title, new.body); END"
     )
+    # Where each task, run and file sits in the index: `kind` and `ref` are not indexed in an
+    # FTS5 table, so a delete by them would read the whole index. A delete by rowid does not.
     tx.execute(
-        "CREATE TRIGGER IF NOT EXISTS search_task AFTER INSERT ON tasks BEGIN"
-        " INSERT INTO search (kind, ref, project, title, body) VALUES"
-        " ('task', new.id, new.project, new.title, new.brief); END"
+        "CREATE TABLE IF NOT EXISTS search_rows (kind TEXT NOT NULL, key TEXT NOT NULL,"
+        " at INTEGER NOT NULL, PRIMARY KEY (kind, key)) WITHOUT ROWID"
     )
+    if not tx.value("SELECT count(*) FROM search_rows"):  # an index from before this table
+        tx.execute(
+            "INSERT OR REPLACE INTO search_rows (kind, key, at) SELECT kind,"
+            " CASE kind WHEN 'file' THEN title ELSE CAST(ref AS TEXT) END, rowid FROM search"
+            " WHERE kind IN ('task', 'run', 'file')"
+        )
+    tx.execute("DROP TRIGGER IF EXISTS search_task")
     tx.execute(
-        "CREATE TRIGGER IF NOT EXISTS search_task_result AFTER UPDATE OF result ON tasks"
-        " WHEN new.result != old.result BEGIN"
-        " DELETE FROM search WHERE kind = 'task' AND ref = new.id;"
+        "CREATE TRIGGER search_task AFTER INSERT ON tasks BEGIN"
         " INSERT INTO search (kind, ref, project, title, body) VALUES"
-        " ('task', new.id, new.project, new.title, new.brief || char(10) || new.result); END"
+        " ('task', new.id, new.project, new.title, new.brief);"
+        " INSERT OR REPLACE INTO search_rows (kind, key, at)"
+        " VALUES ('task', CAST(new.id AS TEXT), last_insert_rowid()); END"
+    )
+    tx.execute("DROP TRIGGER IF EXISTS search_task_result")
+    tx.execute(
+        "CREATE TRIGGER search_task_result AFTER UPDATE OF result ON tasks"
+        " WHEN new.result != old.result BEGIN"
+        " DELETE FROM search WHERE rowid IN (SELECT at FROM search_rows"
+        " WHERE kind = 'task' AND key = CAST(new.id AS TEXT));"
+        " INSERT INTO search (kind, ref, project, title, body) VALUES"
+        " ('task', new.id, new.project, new.title, new.brief || char(10) || new.result);"
+        " INSERT OR REPLACE INTO search_rows (kind, key, at)"
+        " VALUES ('task', CAST(new.id AS TEXT), last_insert_rowid()); END"
     )
     if not tx.value("SELECT count(*) FROM search") and tx.value("SELECT count(*) FROM messages"):
         tx.execute(
@@ -339,6 +361,7 @@ class Timer:
     next_due: str | None
     active: int
     last_fired: str | None
+    external: int = 0  # 1: a run in quarantine set it, so its runs are in quarantine too
 
 
 @dataclass(frozen=True, slots=True)
@@ -1459,7 +1482,7 @@ def pending_approval_count(db: LiteWriter | Tx, thread: str) -> int:
 
 # Timers ------------------------------------------------------------------------
 
-_TIMER_COLS = "id, agent, prompt, project, cron, next_due, active, last_fired"
+_TIMER_COLS = "id, agent, prompt, project, cron, next_due, active, last_fired, external"
 
 
 def add_timer(
@@ -1470,15 +1493,17 @@ def add_timer(
     next_due: str,
     project: str = "",
     by: str = "you",
+    external: bool = False,
 ) -> int:
     timer_id: int = tx.value(
-        "INSERT INTO timers (agent, prompt, project, cron, next_due)"
-        " VALUES (:a, :p, :proj, :c, :d) RETURNING id",
+        "INSERT INTO timers (agent, prompt, project, cron, next_due, external)"
+        " VALUES (:a, :p, :proj, :c, :d, :x) RETURNING id",
         a=agent,
         p=prompt,
         proj=project,
         c=cron,
         d=next_due,
+        x=int(external),
     )
     audit.record(
         tx,
@@ -1935,31 +1960,47 @@ def search(
 
 def index_run(tx: Tx, run_id: int, agent: str, project: str, text: str) -> None:
     """A run in the search index: what the agent said, the tools it used, the commands."""
-    tx.execute("DELETE FROM search WHERE kind = 'run' AND ref = :r", r=run_id)
+    _unindex(tx, "run", str(run_id))
     if text.strip():
-        tx.execute(
-            "INSERT INTO search (kind, ref, project, title, body) VALUES ('run', :r, :p, :t, :b)",
-            r=run_id,
-            p=project,
-            t=f"Run {run_id} · {agent}",
-            b=text[:200_000],
-        )
+        _index(tx, "run", str(run_id), run_id, project, f"Run {run_id} · {agent}", text[:200_000])
+
+
+def _unindex(tx: Tx, kind: str, key: str) -> None:
+    """Take one task, run or file out of the index, by its rowid (no scan of the index)."""
+    tx.execute(
+        "DELETE FROM search WHERE rowid IN"
+        " (SELECT at FROM search_rows WHERE kind = :k AND key = :key)",
+        k=kind,
+        key=key,
+    )
+    tx.execute("DELETE FROM search_rows WHERE kind = :k AND key = :key", k=kind, key=key)
+
+
+def _index(tx: Tx, kind: str, key: str, ref: int, project: str, title: str, body: str) -> None:
+    tx.execute(
+        "INSERT INTO search (kind, ref, project, title, body) VALUES (:k, :r, :p, :t, :b)",
+        k=kind,
+        r=ref,
+        p=project,
+        t=title,
+        b=body,
+    )
+    tx.execute(
+        "INSERT OR REPLACE INTO search_rows (kind, key, at) VALUES (:k, :key, last_insert_rowid())",
+        k=kind,
+        key=key,
+    )
 
 
 def index_files(tx: Tx, changed: list[tuple[str, float, str, str]], gone: list[str]) -> None:
     """Workspace files in the search index: (path, mtime, project, text) for each new or
     changed file; `gone` are paths no longer there."""
     for rel in gone:
-        tx.execute("DELETE FROM search WHERE kind = 'file' AND title = :p", p=rel)
+        _unindex(tx, "file", rel)
         tx.execute("DELETE FROM search_files WHERE path = :p", p=rel)
     for rel, mtime, project, body in changed:
-        tx.execute("DELETE FROM search WHERE kind = 'file' AND title = :p", p=rel)
-        tx.execute(
-            "INSERT INTO search (kind, ref, project, title, body) VALUES ('file', 0, :pr, :p, :b)",
-            pr=project,
-            p=rel,
-            b=body,
-        )
+        _unindex(tx, "file", rel)
+        _index(tx, "file", rel, 0, project, rel, body)
         tx.execute(
             "INSERT INTO search_files (path, mtime) VALUES (:p, :m)"
             " ON CONFLICT (path) DO UPDATE SET mtime = excluded.mtime",
@@ -2058,25 +2099,33 @@ class RunToken:
     agent: str
     task_id: int | None
     thread: str
+    quarantine: int = 0
 
 
 def add_run_token(
-    tx: Tx, digest: str, run_id: int | None, agent: str, task_id: int | None, thread: str
+    tx: Tx,
+    digest: str,
+    run_id: int | None,
+    agent: str,
+    task_id: int | None,
+    thread: str,
+    quarantine: bool = False,
 ) -> None:
     tx.execute(
-        "INSERT INTO run_tokens (hash, run_id, agent, task_id, thread)"
-        " VALUES (:h, :r, :a, :t, :th)",
+        "INSERT INTO run_tokens (hash, run_id, agent, task_id, thread, quarantine)"
+        " VALUES (:h, :r, :a, :t, :th, :q)",
         h=digest,
         r=run_id,
         a=agent,
         t=task_id,
         th=thread,
+        q=int(quarantine),
     )
 
 
 def get_run_token(db: LiteWriter | Tx, digest: str) -> RunToken | None:
     return db.one(
-        "SELECT run_id, agent, task_id, thread FROM run_tokens WHERE hash = :h",
+        "SELECT run_id, agent, task_id, thread, quarantine FROM run_tokens WHERE hash = :h",
         RunToken,
         h=digest,
     )

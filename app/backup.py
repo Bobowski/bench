@@ -78,7 +78,8 @@ def backup(home: Path, dest: Path, db_path: Path | None = None) -> tuple[Path, i
     """Write the archive. Returns its path and the number of files in it."""
     home = home.expanduser().resolve()
     dest = dest.expanduser().resolve()
-    if dest.is_dir():
+    if dest.is_dir() or not dest.name.endswith((".tar.gz", ".tgz")):
+        # A path that is no archive name is a folder (`bench backup /Volumes/USB/`): make it.
         dest = dest / default_path(home).name
     if dest.is_relative_to(home):
         raise BackupError(f"write the backup outside the workspace, not in {home}")
@@ -99,6 +100,7 @@ def backup(home: Path, dest: Path, db_path: Path | None = None) -> tuple[Path, i
                 snapshot_db(db, copy)
                 tar.add(copy, arcname=f"{home.name}/.bench/{DB_NAME}")
                 count += 1
+        tmp.chmod(0o600)  # your chats and run logs: only you read the archive
         tmp.replace(dest)
     return dest, count
 

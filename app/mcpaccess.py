@@ -80,9 +80,10 @@ def write_claude_config(path: Path, config: dict[str, Any]) -> Path:
     return path
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class Redactor:
-    """Replaces known secret values on a line before Bench records or shows it."""
+    """Replaces known secret values on a line before Bench records or shows it. `add` teaches
+    it a token the run gets later (a fresh one from `bench mcp-token`)."""
 
     values: tuple[str, ...] = ()
 
@@ -91,6 +92,9 @@ class Redactor:
         # Short values would hide ordinary words; real tokens are long.
         kept = sorted({v for v in values if v and len(v) >= 8}, key=len, reverse=True)
         return cls(tuple(kept))
+
+    def add(self, *values: str) -> None:
+        self.values = Redactor.of(*self.values, *values).values
 
     def __call__(self, line: str) -> str:
         for v in self.values:

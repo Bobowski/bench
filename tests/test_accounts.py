@@ -772,3 +772,24 @@ async def test_api_mcp_add_is_the_owners_and_returns_the_sign_in_url(fake, clien
         r.status_code == 201 and out["status"] == "needs-sign-in" and out["added_to"] == ["github"]
     )
     assert out["url"].startswith(f"{ISSUER}/authorize?")
+
+
+async def test_only_https_endpoints_count(monkeypatch):
+    """The issuer, the metadata URL a challenge names, and the registration and revocation
+    endpoints must be HTTPS (or this machine): Bench sends no token over plain HTTP."""
+    assert oauth._safe("https://a.test/revoke") == "https://a.test/revoke"
+    assert oauth._safe("http://127.0.0.1:9/revoke") == "http://127.0.0.1:9/revoke"
+    assert oauth._safe("http://a.test/revoke") == "" and oauth._safe(None) == ""
+    with pytest.raises(oauth.OAuthError, match="not HTTPS"):
+        await oauth.auth_server("http://auth.example.test")
+    fake = FakeServers()
+    monkeypatch.setattr(oauth, "TRANSPORT", httpx.MockTransport(fake.handler))
+    found = await oauth.discover(MCP)
+    assert found.server is not None and found.server.revocation_endpoint.startswith("https://")
+
+
+def test_the_redactor_learns_a_token_in_mid_run():
+    r = Redactor.of("tok-123456789")
+    assert r("fresh-token-abcdef") == "fresh-token-abcdef"
+    r.add("fresh-token-abcdef")
+    assert r("a fresh-token-abcdef b tok-123456789") == "a [redacted] b [redacted]"

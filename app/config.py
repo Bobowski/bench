@@ -146,6 +146,7 @@ class CliConfig:
     bench_home: str = "~/Bench"
     bench_port: str = "7380"
     stario_port: str = ""
+    bench_service: str = ""  # "1" under launchd or systemd (`bench service install`)
 
     @classmethod
     def from_env(cls) -> CliConfig:

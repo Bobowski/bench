@@ -9,6 +9,7 @@ import sys
 import tarfile
 import time
 from contextlib import redirect_stdout
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -269,3 +270,63 @@ async def test_doctor_live_records_the_acp_transcript(home, tmp_path):
     text = path.read_text()
     assert '"way":"out"' in text and '"way":"in"' in text
     assert "initialize" in text and "session/prompt" in text
+
+
+# The second review pass: the service's environment, backups into a folder, private state ----
+
+
+def test_the_service_keeps_the_proxy_and_does_not_loop(tmp_path, home, monkeypatch, capsys):
+    s = service.Service(
+        tmp_path / "Bench",
+        "7380",
+        tmp_path / "user",
+        "macos",
+        ("/opt/bin/bench",),
+        "/usr/bin:/bin",
+        (("HTTPS_PROXY", "http://u:50%25@proxy:8080"), ("BENCH_STATE_ROOT", "/x/state")),
+    )
+    plist = plistlib.loads(s.content().encode())
+    env = plist["EnvironmentVariables"]
+    assert env["HTTPS_PROXY"] == "http://u:50%25@proxy:8080" and env["BENCH_SERVICE"] == "1"
+    assert env["BENCH_STATE_ROOT"] == "/x/state" and plist["ThrottleInterval"] == 60
+    unit = replace(s, os_kind="linux").content()
+    assert 'Environment="HTTPS_PROXY=http://u:50%%25@proxy:8080"' in unit  # % is escaped
+    service.install(s, lambda argv: (0, ""))
+    assert stat.S_IMODE(s.file.stat().st_mode) == 0o600  # a proxy URL may hold a password
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:1")
+    assert ("HTTPS_PROXY", "http://proxy:1") in service.Service.here(home, "7380").keep_env
+    # Under the service, a workspace that another Bench holds is a clean exit, not a loop.
+    from app import lock
+
+    held = lock.take(home / ".bench", "7380")
+    try:
+        monkeypatch.setattr(cli, "ENV", cli.CliConfig(bench_home=str(home), bench_service="1"))
+        assert cli.main(["serve", "--no-open", "--port", "7399"]) == 0
+        assert "already runs" in capsys.readouterr().out
+        monkeypatch.setattr(cli, "ENV", cli.CliConfig(bench_home=str(home)))
+        assert cli.main(["serve", "--no-open", "--port", "7399"]) != 0
+    finally:
+        lock.release(held)
+
+
+def test_a_backup_path_without_an_archive_name_is_a_folder(home, tmp_path):
+    path, _ = backup.backup(home, tmp_path / "usb" / "backups")  # not there yet
+    assert path.parent == tmp_path / "usb" / "backups" and path.name.endswith(".tar.gz")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    named, _ = backup.backup(home, tmp_path / "mine.tar.gz")
+    assert named == (tmp_path / "mine.tar.gz").resolve()
+
+
+def test_the_state_folder_is_yours_alone(home):
+    from app.workspace import private_state
+
+    state = home / ".bench"
+    (state / "logs").mkdir(parents=True, exist_ok=True)
+    for name in ("bench.sqlite3", "bench.sqlite3-wal", "logs/server.log"):
+        (state / name).touch()
+        (state / name).chmod(0o644)
+    state.chmod(0o755)
+    private_state(state)
+    assert stat.S_IMODE(state.stat().st_mode) == 0o700
+    for name in ("bench.sqlite3", "bench.sqlite3-wal", "logs/server.log"):
+        assert stat.S_IMODE((state / name).stat().st_mode) == 0o600, name

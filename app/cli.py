@@ -481,21 +481,23 @@ def cmd_serve(a: argparse.Namespace) -> None:
         raise CliError(f"no workspace at {env['BENCH_HOME']}: run `bench init` first")
     from app import lock
     from app.config import Config
+    from app.workspace import private_state
 
     state = Config(
         bench_home=Path(env["BENCH_HOME"]), data_dir=Path(env.get("PROJECT_DATA_DIR", ""))
     ).state_dir
-    if a.direct:  # the server takes the lock itself; check now for a clear message
-        try:
-            lock.release(lock.take(state, env["STARIO_PORT"]))
-        except lock.AlreadyRunning as e:
-            raise CliError(str(e)) from None
-    else:
-        try:
-            held = lock.take(state, env["STARIO_PORT"])  # held while the supervisor runs
-        except lock.AlreadyRunning as e:
-            raise CliError(str(e)) from None
-        _ = held
+    private_state(state)  # .bench/ is yours alone: 0700, its database and logs 0600
+    try:
+        held = lock.take(state, env["STARIO_PORT"])  # held while the supervisor runs
+    except lock.AlreadyRunning as e:
+        if ENV.bench_service:
+            # The background service, while you run Bench by hand: a clean exit, so launchd
+            # and systemd do not start it again every few seconds.
+            print(f"{e} The service does not start a second one.")
+            return
+        raise CliError(str(e)) from None
+    if a.direct:  # the server takes the lock itself; this was the check for a clear message
+        lock.release(held)
     print(
         f"Bench on http://127.0.0.1:{env['STARIO_PORT']}  (workspace {env['BENCH_HOME']})",
         flush=True,

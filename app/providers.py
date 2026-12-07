@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -118,6 +119,8 @@ def claude_command(req: RunRequest) -> list[str]:
     for path, folder in scope.claude_paths():
         spec = f"{_claude_path(path)}/**" if folder else _claude_path(path)
         deny += [f"{t}({spec})" for t in ("Read", "Edit", "Write")]
+    # A repo's .git holds its config and hooks, which run programs: no agent edits them.
+    deny += [f"{t}(**/.git/**)" for t in ("Edit", "Write")]
     cmd += ["--disallowedTools", ",".join(deny)]
     if req.mcp_config is not None:
         # Bench signs in to some of the agent's servers: the run gets exactly the servers in
@@ -201,20 +204,35 @@ class Scope:
         )
 
     def blocks(self, path: Path) -> bool:
-        """True when `path` is (inside) a protected file or folder and not in an open one."""
-        p = _real(path)
-        if any(p == o or o in p.parents for o in self.open):
+        """True when `path` is (inside) a protected file or folder and not in an open one, or
+        inside any `.git` (its config and hooks run programs). Names compare without case and
+        Unicode form: on a Mac, `BENCH.TOML` is `bench.toml`."""
+        if not self.protected:
             return False
-        return any(p == q or q in p.parents for q in self.protected)
+        p = _fold(path)
+        if ".git" in p.parts:
+            return True
+        if any(_under(p, _fold(o)) for o in self.open):
+            return False
+        return any(_under(p, _fold(q)) for q in self.protected)
+
+    def covers(self, path: Path) -> bool:
+        """True when `path` is a folder that holds a protected file (the workspace root, or
+        above): a search of the whole folder would read it."""
+        p = _fold(path)
+        return any(_under(_fold(q), p) for q in self.protected)
 
     def inside(self, path: Path, folders: tuple[Path, ...]) -> bool:
         p = _real(path)
         return any(p == f or f in p.parents for f in folders)
 
-    def resolve(self, raw: str) -> Path:
-        p = Path(raw).expanduser()
+    def resolve(self, raw: str, base: Path | None = None) -> Path:
+        try:
+            p = Path(raw).expanduser()
+        except RuntimeError:  # `~nobody/x`: no such user; the shell keeps the word as it is
+            p = Path(raw)
         if not p.is_absolute():
-            p = (self.cwd or Path.cwd()) / p
+            p = (base or self.cwd or Path.cwd()) / p
         return p
 
     def claude_paths(self) -> list[tuple[Path, bool]]:
@@ -241,6 +259,15 @@ def _real(path: Path) -> Path:
         return path.expanduser().resolve()
     except OSError, RuntimeError:
         return Path(os.path.normpath(path.expanduser()))
+
+
+def _fold(path: Path) -> Path:
+    """The real path, lower case, in one Unicode form: how a Mac's disk compares names."""
+    return Path(unicodedata.normalize("NFC", str(_real(path))).casefold())
+
+
+def _under(path: Path, folder: Path) -> bool:
+    return path == folder or folder in path.parents
 
 
 # `bench` commands that only you run: an agent never gets them.
@@ -301,7 +328,13 @@ _OPS = frozenset(";&|()<>")
 # What a command may not hide behind: a variable, a substitution, `eval`, a here-string, or a
 # variable that changes what git or the loader runs. Bench cannot tell what such a line runs,
 # so it asks you.
-_EXPANSION = re.compile(r"\$[\w{(@*#?!$-]|`|<<<")
+_EXPANSION = re.compile(r"\$[\w{(@*#?!$'\"-]|`|<<<")
+# `{a,b}` and `{1..3}`: the shell writes other words than the ones Bench reads.
+_BRACES = re.compile(r"\{[^\s{}]*(,|\.\.)[^\s{}]*\}")
+# `~user`, `~+`, `~-`: a folder Bench cannot name. `~` and `~/x` are your home.
+_TILDE = re.compile(r"(^|[\s=:;&|(<>])~[^/\s;&|)<>]")
+# Programs that run the words after them as a command Bench cannot follow.
+ASK_PROGRAMS = ("eval", "exec", "source", ".", "sudo", "doas", "xargs", "watch", "script")
 _UNSAFE_ASSIGN = re.compile(r"(^|[\s;&|(])(export\s+|env\s+(-\S+\s+)*)?(GIT_|LD_|DYLD_)\w*=")
 _GLOB = re.compile(r"[*?\[]")
 
@@ -381,14 +414,60 @@ def parse_shell(cmd: str, depth: int = 0) -> Shell:
     return out
 
 
+# Programs that only start another one: `env git push` runs git.
+WRAPPERS = ("env", "command", "nice", "nohup", "time", "timeout")
+_WRAPPER_FLAGS = {  # their options that take no value
+    "env": ("-i", "-", "--ignore-environment"),
+    "command": ("-p",),
+    "time": ("-p",),
+    "timeout": ("--foreground", "--preserve-status", "-v", "--verbose"),
+}
+_WRAPPER_VALUES = {  # their options that take the next word
+    "env": ("-u", "--unset", "-C", "--chdir"),
+    "nice": ("-n", "--adjustment"),
+    "timeout": ("-s", "--signal", "-k", "--kill-after"),
+}
+_ASSIGN = re.compile(r"[A-Za-z_]\w*=.*")
+
+
+def unwrap(words: list[str]) -> list[str] | None:
+    """A simple command without the programs that only start another one. None when Bench
+    cannot tell which word is the program (an option it does not know): then it asks."""
+    for _ in range(8):
+        if not words:
+            return None
+        name = Path(words[0]).name
+        if name not in WRAPPERS:
+            return words
+        flags, values = _WRAPPER_FLAGS.get(name, ()), _WRAPPER_VALUES.get(name, ())
+        i = 1
+        while i < len(words):
+            w = words[i]
+            if name == "env" and _ASSIGN.fullmatch(w):
+                i += 1
+            elif w in flags or (name == "nice" and re.fullmatch(r"-\d+", w)):
+                i += 1
+            elif w in values:
+                i += 2
+            elif any(w.startswith(v + "=") for v in values if v.startswith("--")):
+                i += 1
+            elif w.startswith("-"):
+                return None
+            else:
+                break
+        if name == "timeout":
+            i += 1  # the duration
+        words = words[i:]
+    return None
+
+
 def _program(words: list[str]) -> tuple[int, str]:
-    """The index and name of the program a simple command runs (`env git` runs git)."""
-    i = 0
-    while i < len(words) and Path(words[i]).name in ("env", "command", "nice", "nohup", "time"):
-        i += 1
-        while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
-            i += 1
-    return (i, Path(words[i]).name) if i < len(words) else (len(words), "")
+    """The index and name of the program a simple command runs (`env git` runs git); '' when
+    Bench cannot tell."""
+    real = unwrap(words)
+    if real is None:
+        return len(words), ""
+    return len(words) - len(real), Path(real[0]).name
 
 
 def git_parts(args: list[str]) -> tuple[list[str], str, list[str]]:
@@ -412,6 +491,38 @@ def _subcommand(name: str, args: list[str]) -> str:
     return next((a for a in args if not a.startswith("-")), "")
 
 
+# git subcommands that send commits out: denied without `push = true`.
+GIT_PUSHES = ("push", "send-pack", "http-push")
+_CONFIG_READS = (
+    "--get",
+    "--get-all",
+    "--get-regexp",
+    "--list",
+    "-l",
+    "--show-origin",
+    "get",
+    "list",
+)
+_CONFIG_WRITES = (
+    "--add",
+    "--unset",
+    "--unset-all",
+    "--replace-all",
+    "--edit",
+    "-e",
+    "--rename-section",
+    "--remove-section",
+    "--file",
+    "-f",
+    "--blob",
+    "set",
+    "unset",
+    "edit",
+    "rename-section",
+    "remove-section",
+)
+
+
 def _git_denied(args: list[str], agent: Agent) -> str:
     """Why this git command is denied ('' when it is not)."""
     opts, sub, rest = git_parts(args)
@@ -420,22 +531,97 @@ def _git_denied(args: list[str], agent: Agent) -> str:
             glued = bad == "-c" and o.startswith("-c") and o != "-c" and not o.startswith("--")
             if o == bad or o.startswith(bad + "=") or glued:
                 return f"git {bad}"
-    if sub == "push" and not agent.push:
+    if sub in GIT_PUSHES and not agent.push:
         return "git push"
     if sub == "config":
-        reads = ("--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin")
-        if (
-            not any(r in rest for r in reads)
-            and len([r for r in rest if not r.startswith("-")]) != 1
-        ):
+        plain = [r for r in rest if not r.startswith("-")]
+        reads = any(r in _CONFIG_READS for r in rest)
+        writes = any(r in _CONFIG_WRITES or r.startswith("--file=") for r in rest)
+        if writes or (not reads and len(plain) != 1) or len(plain) > 3:
             return "git config"  # setting a value: core.pager, an alias, a hook path
     return ""
 
 
-def denial(words: list[str], agent: Agent) -> str:
-    """Why this simple command is denied ('' when it is not)."""
-    i, name = _program(words)
-    args = words[i + 1 :]
+# The git subcommands an agent with `git` on its list runs without asking. Any other one asks:
+# many (rebase --exec, bisect run, submodule foreach, clone -c, ls-remote --upload-pack,
+# difftool -x, archive --exec) run a program of the caller's choice.
+GIT_ALLOWED = (
+    "status",
+    "log",
+    "diff",
+    "show",
+    "add",
+    "commit",
+    "branch",
+    "checkout",
+    "switch",
+    "restore",
+    "merge",
+    "stash",
+    "rev-parse",
+    "ls-files",
+    "blame",
+    "fetch",
+    "pull",
+    "tag",
+    "remote",
+    "worktree",
+    "config",  # reads only: _git_denied refuses a write
+)
+_GIT_GLOBAL_OK = ("--no-pager", "-P", "--no-optional-locks", "--version", "--help")
+# Options that name a program to run, or a file to write.
+_GIT_PROGRAM_OPTIONS = (
+    "--upload-pack",
+    "--receive-pack",
+    "--exec",
+    "--extcmd",
+    "-x",
+    "--config",
+    "--config-env",
+    "--ext-diff",
+    "--output",
+    "--open-files-in-pager",
+)
+
+
+def git_asks(args: list[str]) -> bool:
+    """True when Bench does not know this git command to be free of other programs: a
+    subcommand off the list, or an option that names a program."""
+    opts, sub, rest = git_parts(args)
+    i = 0
+    while i < len(opts):
+        if opts[i] == "-C":
+            i += 2
+        elif opts[i] in _GIT_GLOBAL_OK:
+            i += 1
+        else:
+            return True
+    if not sub:
+        return False
+    head = rest[: rest.index("--")] if "--" in rest else rest
+    for w in head:
+        if any(w == o or w.startswith(o + "=") for o in _GIT_PROGRAM_OPTIONS):
+            return True
+        if w.startswith("-x") and not w.startswith("--"):
+            return True
+    if sub in GIT_PUSHES:
+        return False  # allowed only with `push = true` (_git_denied)
+    if sub not in GIT_ALLOWED:
+        return True
+    if sub in ("merge", "pull") and any(
+        w.startswith("--strategy") or (w.startswith("-s") and not w.startswith("--")) for w in head
+    ):
+        return True  # a strategy is a program: git-merge-<name>
+    if sub == "tag":  # listing only
+        return not all(w in ("-l", "--list") or w.startswith("-n") for w in head[:1])
+    if sub == "remote":
+        return bool(head) and head[0] not in ("-v", "--verbose", "show", "get-url")
+    if sub == "worktree":
+        return head[:1] != ["list"]
+    return False
+
+
+def _denied_one(name: str, args: list[str], agent: Agent) -> str:
     if name == "git":
         return _git_denied(args, agent)
     if name == "bench" and _subcommand(name, args) in OWNER_COMMANDS:
@@ -443,42 +629,114 @@ def denial(words: list[str], agent: Agent) -> str:
     return ""
 
 
+def denial(words: list[str], agent: Agent) -> str:
+    """Why this simple command is denied ('' when it is not). An owner-only `bench` command
+    counts in any position (`xargs bench token`, `find -exec bench token`); so does a denied
+    git command behind a program Bench cannot follow."""
+    real = unwrap(words)
+    clear = real is not None and Path(real[0]).name not in ASK_PROGRAMS
+    if real is not None and (why := _denied_one(Path(real[0]).name, real[1:], agent)):
+        return why
+    for i, w in enumerate(words):
+        name = Path(w).name
+        if name == "bench" or (name == "git" and not clear):
+            if why := _denied_one(name, words[i + 1 :], agent):
+                return why
+    return ""
+
+
+def _escapes(cmd: str) -> bool:
+    r"""True when a backslash changes a word outside quotes (`\git`, `ben\ch.toml`): the shell
+    reads another word than the one Bench sees. A line continuation and `\ ` are fine."""
+    quote = ""
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if quote == "'":
+            quote = "" if ch == "'" else quote
+        elif ch == "\\":
+            nxt = cmd[i + 1 : i + 2]
+            if not quote and nxt and not nxt.isspace():
+                return True
+            i += 1
+        elif ch in "'\"":
+            quote = "" if quote == ch else (quote or ch)
+        i += 1
+    return False
+
+
 def risky(cmd: str) -> bool:
-    """True when Bench cannot tell what the line runs: a variable, a substitution, `eval`, a
-    shell's `-c`, a here-string, or a GIT_*, LD_* or DYLD_* variable."""
+    """True when Bench cannot tell what the line runs: a variable, a substitution, `$'...'`,
+    brace expansion, a backslash in a word, `~user`, `eval`, `exec`, `xargs`, `sudo`, a shell's
+    `-c`, a here-string, a wrapper with an option Bench does not know, or a GIT_*, LD_* or
+    DYLD_* variable."""
     if _EXPANSION.search(cmd) or _UNSAFE_ASSIGN.search(cmd):
         return True
+    if _BRACES.search(cmd) or _TILDE.search(cmd) or _escapes(cmd):
+        return True
     for part in parse_shell(cmd).parts:
-        _, name = _program(part)
-        if name in ("eval", "exec", "source", "."):
+        real = unwrap(part)
+        if real is None:
             return True
-        if name in SHELLS and any(w.startswith("-") and "c" in w.lstrip("-") for w in part[1:]):
+        name = Path(real[0]).name
+        if name in ASK_PROGRAMS:
+            return True
+        if name in SHELLS and any(w.startswith("-") and "c" in w.lstrip("-") for w in real[1:]):
             return True
     return False
 
 
+def _touches(raw: str, scope: Scope, base: Path | None = None) -> bool:
+    """True when a word names a protected file or folder, also through a glob."""
+    raw = raw.removeprefix("file://")
+    if not raw:
+        return False
+    path = scope.resolve(raw, base)
+    if not _GLOB.search(raw):
+        return scope.blocks(path)
+    head = Path(path.anchor or "/")
+    for part in path.parts[1:]:
+        if _GLOB.search(part):
+            break
+        head = head / part
+    return scope.blocks(head) or any(scope.blocks(p) for p in _expand(path))
+
+
 def names_protected(cmd: str, scope: Scope) -> bool:
-    """True when a command names a file or folder no agent may touch (also through a glob)."""
+    """True when a command names a file or folder no agent may touch (also through a glob,
+    `KEY=path`, or git's `rev:path` and `-C folder`)."""
     if not scope.protected:
         return False
-    for word in parse_shell(cmd).words:
+    sh = parse_shell(cmd)
+    for word in sh.words:
         candidates = [word]
         if "=" in word:
             candidates.append(word.split("=", 1)[1])  # --git-dir=.bench/x, FILE=.bench/token
+        if ":" in word:
+            candidates.append(word.rsplit(":", 1)[1])  # HEAD:bench.toml
         for raw in candidates:
             if not raw or raw.startswith("-") and "/" not in raw:
                 continue
-            if _GLOB.search(raw):
-                if any(scope.blocks(p) for p in _expand(scope.resolve(raw))):
-                    return True
-                continue
-            if scope.blocks(scope.resolve(raw)):
+            if _touches(raw, scope):
                 return True
+    for part in sh.parts:
+        real = unwrap(part) or part
+        if Path(real[0]).name != "git":
+            continue
+        opts, _, rest = git_parts(real[1:])
+        if "-C" not in opts[:-1]:
+            continue
+        base = scope.resolve(opts[opts.index("-C") + 1])
+        for word in rest:
+            for raw in (word, word.rsplit(":", 1)[-1]):
+                if raw and not raw.startswith("-") and _touches(raw, scope, base):
+                    return True
     return False
 
 
 def _expand(pattern: Path, limit: int = 2000) -> list[Path]:
-    """The paths a shell glob names, hidden ones too (a shell's `.ben?` finds `.bench`)."""
+    """The paths a shell glob names, hidden ones too (a shell's `.ben?` finds `.bench`).
+    Names match without case, as on a Mac's disk."""
     found = [Path(pattern.anchor or "/")]
     for part in pattern.parts[1:]:
         if not _GLOB.search(part):
@@ -487,7 +745,11 @@ def _expand(pattern: Path, limit: int = 2000) -> list[Path]:
         nxt: list[Path] = []
         for folder in found:
             try:
-                nxt += [e for e in folder.iterdir() if fnmatch.fnmatchcase(e.name, part)]
+                nxt += [
+                    e
+                    for e in folder.iterdir()
+                    if fnmatch.fnmatchcase(e.name.casefold(), part.casefold())
+                ]
             except OSError:
                 continue
         found = nxt[:limit]
@@ -543,6 +805,50 @@ def paths_of(tool: dict[str, Any]) -> list[str]:
             if isinstance(value, str):
                 found.append(value)
     return found
+
+
+# Fields that hold what a tool writes, not where: their text is not a path.
+_CONTENT_KEYS = (
+    "content",
+    "new_string",
+    "old_string",
+    "new_str",
+    "old_str",
+    "newText",
+    "oldText",
+    "text",
+    "patch",
+    "diff",
+    "prompt",
+    "description",
+)
+
+
+def _strings(value: object, depth: int = 0) -> list[str]:
+    """Every short one-line string in a tool's raw input, whatever its field is called."""
+    if isinstance(value, str):
+        return [value] if value and len(value) <= 1024 and "\n" not in value else []
+    if depth > 4:
+        return []
+    if isinstance(value, dict):
+        out: list[str] = []
+        for k, v in cast(dict[str, object], value).items():
+            if k not in _CONTENT_KEYS:
+                out += _strings(v, depth + 1)
+        return out
+    if isinstance(value, list):
+        return [x for v in cast(list[object], value) for x in _strings(v, depth + 1)]
+    return []
+
+
+def mentions_protected(tool: dict[str, Any], scope: Scope) -> bool:
+    """True when a tool call that is no command names a protected path anywhere: in a field
+    Bench does not know (each CLI names its fields differently), or in its title."""
+    if not scope.protected:
+        return False
+    title = str(tool.get("title", ""))
+    words = [w.strip("'\"`,;:()[]<>") for w in title.split()]
+    return any(_touches(raw, scope) for raw in [*_strings(tool.get("rawInput")), *words] if raw)
 
 
 def url_of(tool: dict[str, Any]) -> str:
@@ -619,16 +925,26 @@ def decide(agent: Agent, tool: dict[str, Any], scope: Scope | None = None) -> st
             return "allow" if programs == {"bench"} and not sh.writes else "ask"
         if "*" in agent.shell:
             return "allow"
+        for words in sh.parts:
+            i, name = _program(words)
+            if name == "git" and git_asks(words[i + 1 :]):
+                return "ask"
         if sh.writes and not agent.write:
             return "ask"
         return "allow" if all(_program(w)[1] in agent.shell for w in sh.parts) else "ask"
     paths = [scope.resolve(p) for p in paths_of(tool)]
-    if any(scope.blocks(p) for p in paths):
+    if any(scope.blocks(p) for p in paths) or mentions_protected(tool, scope):
         return "deny"
     if kind == "fetch":
         host = fetch_host(tool)
         return "allow" if host and host in agent.fetch and not scope.quarantine else "ask"
     if kind in READ_KINDS:
+        # A search of a folder that holds Bench's files, or a read Bench cannot place from
+        # such a folder, would reach them: ask.
+        if kind != "think" and scope.protected and (kind == "search" or not paths):
+            where = paths or ([scope.cwd] if scope.cwd is not None else [])
+            if any(scope.covers(p) for p in where):
+                return "ask"
         return "allow"
     if kind in EDIT_KINDS:
         if scope.quarantine:

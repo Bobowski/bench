@@ -27,16 +27,22 @@ from app.urls import (
     API_CLEAN,
     API_CONNECTION_TEST,
     API_EVENT_NEW,
+    API_MCP_TOKEN,
     API_MESSAGES,
     API_OPEN_KEY,
     API_ROLLBACK,
+    API_RUN_LOG,
     API_SAY,
     API_STATUS,
+    API_TASK,
     API_TASK_CANCEL,
+    API_TASK_DIFF,
     API_TASK_MESSAGE,
     API_TASK_NEW,
+    API_TASKS,
     API_TIMER_NEW,
     API_UPGRADE,
+    API_WATCH,
 )
 from app.workspace import Agent, Provider, Settings, Workspace
 from tests.conftest import owner_token, run_token, sql
@@ -113,6 +119,64 @@ async def test_an_agent_cancels_only_what_it_handed_out(client, home):
     assert r.status_code == 403
     r = await client.post(API_TASK_CANCEL.href(mine), headers=auth(home, agent="lead"))
     assert r.status_code == 200
+
+
+async def test_an_agent_reads_only_its_own_work(client, home):
+    """Chats, tasks and run logs of other agents are not an agent's to read."""
+    theirs = await _task(client, home, agent="scribe")
+    mine = await _task(client, home, by="github", agent="scribe")
+    gh = auth(home, agent="github")
+    r = await client.get(API_MESSAGES.href(query={"thread": "dm:scribe"}), headers=gh)
+    assert r.status_code == 403
+    r = await client.get(API_MESSAGES.href(query={"thread": "dm:github"}), headers=gh)
+    assert r.status_code == 200
+    r = await client.get(API_MESSAGES.href(query={"thread": f"task:{theirs}"}), headers=gh)
+    assert r.status_code == 403
+    assert (await client.get(API_TASK.href(theirs), headers=gh)).status_code == 403
+    assert (await client.get(API_TASK_DIFF.href(theirs), headers=gh)).status_code == 403
+    assert (await client.get(API_TASK.href(mine), headers=gh)).status_code == 200  # it asked
+    listed = (await client.get(API_TASKS.href(), headers=gh)).json()["tasks"]
+    assert [t["id"] for t in listed] == [mine]
+    # The agent that works on a task reads it; the lead reads every task, no other chat.
+    assert (
+        await client.get(API_TASK.href(theirs), headers=auth(home, agent="scribe"))
+    ).status_code == 200
+    lead = auth(home, agent="lead")
+    assert (await client.get(API_TASK.href(theirs), headers=lead)).status_code == 200
+    r = await client.get(API_MESSAGES.href(query={"thread": "dm:scribe"}), headers=lead)
+    assert r.status_code == 403
+    assert (await client.get(API_WATCH.href(), headers=gh)).status_code == 403
+    sql(home, "INSERT INTO runs (agent, thread, provider) VALUES ('scribe', 'dm:scribe', 'fake')")
+    run_id = sql(home, "SELECT max(id) FROM runs")[0][0]
+    assert (await client.get(API_RUN_LOG.href(run_id), headers=gh)).status_code == 403
+    assert (await client.get(API_RUN_LOG.href(run_id), headers=auth(home))).status_code == 200
+    # You read all of it.
+    r = await client.get(API_MESSAGES.href(query={"thread": "dm:scribe"}), headers=auth(home))
+    assert r.status_code == 200
+
+
+async def test_what_a_quarantined_run_hands_out_stays_in_quarantine(client, home):
+    """A task, a timer and a result that come from a run in quarantine are outside content
+    for whoever runs or reads them; such a run gets no MCP token."""
+    token = run_token(home, "lead", thread="chat")
+    sql(home, "UPDATE run_tokens SET quarantine = 1 WHERE hash = ?", token_digest(token))
+    q = {"Authorization": f"Bearer {token}"}
+    r = await client.post(
+        API_TASK_NEW.href(), json={"agent": "github", "brief": "do it"}, headers=q
+    )
+    task_id = r.json()["task"]
+    rows = sql(home, "SELECT external FROM events WHERE thread = ?", f"task:{task_id}")
+    assert rows == [(1,)]
+    r = await client.post(API_TIMER_NEW.href(), json={"prompt": "x", "when": "in 2h"}, headers=q)
+    assert sql(home, "SELECT external FROM timers WHERE id = ?", r.json()["timer"]) == [(1,)]
+    assert (await client.get(API_MCP_TOKEN.href("dbx"), headers=q)).status_code == 403
+    # The same calls from a run that read nothing from outside stay plain.
+    plain = auth(home, agent="lead")
+    r = await client.post(
+        API_TASK_NEW.href(), json={"agent": "github", "brief": "b"}, headers=plain
+    )
+    rows = sql(home, "SELECT external FROM events WHERE thread = ?", f"task:{r.json()['task']}")
+    assert rows == [(0,)]
 
 
 async def test_a_wrong_or_ended_run_token_gets_nothing(client, home):
@@ -401,6 +465,160 @@ def test_decide_adversarial_table():
     pusher = Agent("w", "c", "", shell=("git",), push=True)
     assert decide(pusher, run("git push")) == "allow"
     assert decide(pusher, run("git -c core.pager=x push")) == "deny"
+
+
+# The review of 2026-12-07 (second pass): quoting, braces, case, git as a launcher, wrappers.
+GIT_ONLY = Agent("w", "c", "", shell=("git", "bench", "cat", "ls"), write=False)
+REVIEW_DENY = [
+    "git push",
+    "git -C . push",
+    "git send-pack origin main",
+    "git config --get x --add alias.p push",
+    "git config --global --edit",
+    "git config -f .git/config alias.p push",
+    "bench token",
+    "bench --json token",
+    "BENCH_TOKEN= bench token",
+    "env -u BENCH_TOKEN bench token",
+    "env -u BENCH_TOKEN -u BENCH_AGENT bench token",
+    "xargs bench token",
+    "ls | xargs bench secret ls",
+    "bench mcp-token x",
+    "xargs git push",
+    "timeout 9 git push",
+    "nice -n 1 git push",
+    "nohup git push",
+]
+REVIEW_ASK = [
+    "git $'push'",
+    "git pu{sh,}",
+    "git {push,origin}",
+    "\\git status",
+    "git stat\\us",
+    "cat ~nobody/x",
+    "cat ~+/bench.toml",
+    "ls --version=~1.2",
+    "git ls-remote --upload-pack='touch /tmp/pwned' .",
+    "git clone -c core.sshCommand='touch /tmp/x' ssh://h/r",
+    "git rebase --exec 'git status' HEAD~1",
+    "git bisect run sh -c 'git status'",
+    "git submodule foreach 'git status'",
+    "git remote set-url --push origin x",
+    "git p",
+    "git difftool -x 'sh -c id' HEAD~1",
+    "git grep -O'sh -c id' x",
+    "git archive --remote=. --exec='touch /tmp/x' HEAD",
+    "git fetch --upload-pack 'touch /tmp/x' origin",
+    "git pull --upload-pack=x",
+    "git merge -s ours x",
+    "git log --output=/tmp/x",
+    "git diff --ext-diff",
+    "git tag v1",
+    "git worktree add ../x",
+    "git --git-dir x status",
+    "sudo ls",
+    "xargs ls",
+    "env -S 'ls -la'",
+    "nice --weird ls",
+]
+REVIEW_ALLOW = [
+    "git commit -m x",
+    "git switch -c new-branch",
+    "git stash",
+    "git fetch origin",
+    "git pull --rebase",
+    "git tag -l",
+    "git remote -v",
+    "git worktree list",
+    "git --no-pager log -3",
+    "git show HEAD@{1}",
+    "env FOO=1 git status",
+    "nice -n 5 ls",
+    "timeout 30 git status",
+    "ls ~/",
+]
+
+
+def test_decide_review_table(ws_scope):
+    home, wt, private, scope = ws_scope
+    for cmd in REVIEW_DENY:
+        assert decide(GIT_ONLY, run(cmd), scope) == "deny", cmd
+    for cmd in REVIEW_ASK:
+        assert decide(GIT_ONLY, run(cmd), scope) == "ask", cmd
+    for cmd in REVIEW_ALLOW:
+        assert decide(GIT_ONLY, run(cmd), scope) == "allow", cmd
+    star = Agent("w", "c", "", shell=("*",))
+    for cmd in ("nice -n 1 git push", "timeout 9 git push", "xargs git push"):
+        assert decide(star, run(cmd), scope) == "deny", cmd
+    assert decide(star, run("env -u BENCH_TOKEN -u BENCH_AGENT bench token"), scope) == "deny"
+    assert decide(star, run("git rebase --exec 'make' HEAD~1"), scope) == "allow"  # "*" is all
+
+
+def test_bench_files_by_another_name(ws_scope):
+    """Quoting, braces, letter case, git's own ways to read a file, and `.git`."""
+    home, wt, private, _ = ws_scope
+    (home / "bench.toml").touch()
+    at_home = Scope.for_workspace(home, cwd=home, private=private)
+    in_repo = Scope.for_workspace(home, cwd=wt, private=private)
+    for cmd in (
+        "cat bench.toml",
+        "cat BENCH.TOML",
+        "cat Bench.toml",
+        "ls .BENCH",
+        "cat ben*.toml",
+        "cat BEN*.TOML",
+        "cat ./bench.toml",
+        "cat .//bench.toml",
+        "cat .bench/../bench.toml",
+        "cat < bench.toml",
+        "git show HEAD:bench.toml",
+        "git diff --no-index /dev/null bench.toml",
+        "git --git-dir .bench/x status",
+        "cat .git/config",
+        "ls .git/hooks",
+    ):
+        assert decide(GIT_ONLY, run(cmd), at_home) == "deny", cmd
+    for cmd in ("cat {bench,x}.toml", "cat $'\\x62ench.toml'", "cat .benc{h,}/bench.sqlite3"):
+        assert decide(GIT_ONLY, run(cmd), at_home) == "ask", cmd
+    for cmd in (
+        f"git -C {home} show HEAD:bench.toml",
+        f"git -C {home} show HEAD:BENCH.toml",
+        f"cat {home}/bench.toml",
+        f"cat {str(home).upper()}/bench.toml",
+        f"cat {wt}/.git",
+    ):
+        assert decide(GIT_ONLY, run(cmd), in_repo) == "deny", cmd
+    writer = Agent("w", "c", "", shell=("git",), write=True)
+    repo_git = wt / ".git"
+    for tool in (
+        {"kind": "edit", "locations": [{"path": str(repo_git / "config")}]},
+        {"kind": "edit", "rawInput": {"path": str(repo_git / "hooks" / "pre-commit")}},
+        {"kind": "read", "rawInput": {"path": ".git/config"}},
+        {"kind": "read", "rawInput": {"uri": f"file://{home}/bench.toml"}},
+        {"kind": "read", "rawInput": {"filepath": str(home / "bench.toml")}},
+        {"kind": "read", "title": f"Read {home}/bench.toml"},
+        {"kind": "read", "locations": [{"path": str(home / "BENCH.TOML")}]},
+        {"kind": "read", "locations": [{"path": str(home / ".Bench" / "bench.sqlite3")}]},
+        {"kind": "search", "rawInput": {"pattern": "x", "glob": f"{home}/.bench/**"}},
+        {"kind": "edit", "rawInput": {"target": {"where": str(home / "bench.toml")}}},
+    ):
+        assert decide(writer, tool, in_repo) == "deny", tool
+    # A search of the whole workspace would read bench.toml; a read Bench cannot place, from
+    # the workspace root, could too: both ask. In a worktree they are free.
+    assert decide(writer, {"kind": "search", "rawInput": {"path": str(home)}}, in_repo) == "ask"
+    assert decide(writer, {"kind": "search", "rawInput": {"pattern": "x"}}, at_home) == "ask"
+    assert decide(writer, {"kind": "read", "title": "Read"}, at_home) == "ask"
+    assert decide(writer, {"kind": "search", "rawInput": {"pattern": "x"}}, in_repo) == "allow"
+    memory = {"kind": "search", "rawInput": {"path": str(home / "memory")}}
+    assert decide(writer, memory, at_home) == "allow"
+    assert decide(writer, {"kind": "edit", "rawInput": {"path": "a.py"}}, in_repo) == "allow"
+    # What a tool writes is not a path: a note that names bench.toml is fine.
+    note = {"kind": "edit", "rawInput": {"path": "a.md", "content": "bench.toml"}}
+    assert decide(writer, note, in_repo) == "allow"
+    assert (
+        decide(writer, {"kind": "edit", "locations": [{"path": str(home / "BENCH.md")}]}, in_repo)
+        == "allow"
+    )
 
 
 def test_fetch_asks_unless_the_host_is_allowed():

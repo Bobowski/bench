@@ -58,6 +58,7 @@ class Caller:
     task_id: int | None = None
     thread: str = ""
     run_id: int | None = None
+    quarantine: bool = False  # the run reads outside content: what it hands out is outside too
 
     @property
     def owner(self) -> bool:
@@ -79,7 +80,7 @@ def identify(ws: Workspace, db: LiteWriter, sent: str, headers: Any) -> Caller |
     row = data.get_run_token(db, token_digest(sent))
     if row is None:
         return None
-    return Caller(row.agent, row.task_id, row.thread, row.run_id)
+    return Caller(row.agent, row.task_id, row.thread, row.run_id, bool(row.quarantine))
 
 
 def require_token(ws: Workspace, db: LiteWriter):
@@ -275,8 +276,54 @@ class Api:
         self.engine.wake()
         reply(w, {"ok": True}, 201)
 
+    # What an agent may read: its own chat and run, the tasks it works on or handed out, their
+    # trees, and its project. You read everything. The lead reads every task (it plans them),
+    # not the other agents' chats.
+
+    def _reads_task(self, caller: Caller, task: data.Task | None) -> bool:
+        if caller.owner:
+            return True
+        if task is None:
+            return False
+        try:
+            settings = self.ws.settings()
+        except WorkspaceError:
+            return False
+        if caller.agent == settings.lead or caller.agent in (task.agent, task.requested_by):
+            return True
+        mine = data.get_task(self.db, caller.task_id) if caller.task_id else None
+        project = (mine.project if mine else "") or settings.project_of(caller.agent)
+        if project and task.project == project:
+            return True
+        if mine is None:
+            return False
+        return (
+            task.id == mine.id
+            or mine.id in data.ancestors(self.db, task.id)
+            or task.id in data.ancestors(self.db, mine.id)
+        )
+
+    def _reads_thread(self, caller: Caller, thread: str) -> bool:
+        if caller.owner or thread == caller.thread:
+            return True
+        if (task_id := data.thread_task_id(thread)) is not None:
+            return self._reads_task(caller, data.get_task(self.db, task_id))
+        try:
+            return thread == data.chat_thread(caller.agent, self.ws.settings().lead)
+        except WorkspaceError:
+            return False
+
+    def _must_read_task(self, c: Context, task: data.Task | None) -> data.Task:
+        if task is None:
+            raise BadRequest("no such task", 404)
+        if not self._reads_task(_who(c), task):
+            raise BadRequest(f"{_who(c).agent} may not read task #{task.id}", 403)
+        return task
+
     async def messages(self, c: Context, w: Writer) -> None:
         thread = c.req.query.get("thread", CHAT)
+        if not self._reads_thread(_who(c), thread):
+            raise BadRequest(f"{_who(c).agent} may not read {thread}", 403)
         after_raw = c.req.query.get("after", "0")
         after = int(after_raw) if after_raw.isdecimal() else 0
         rows = data.list_messages(self.db, thread, limit=100, after=after)
@@ -302,7 +349,8 @@ class Api:
     async def tasks(self, c: Context, w: Writer) -> None:
         q = c.req.query
         rows = data.list_tasks(self.db, q.get("status", "open"), q.get("agent", ""))
-        reply(w, {"tasks": [asdict(t) for t in rows]})
+        caller = _who(c)
+        reply(w, {"tasks": [asdict(t) for t in rows if self._reads_task(caller, t)]})
 
     async def task_new(self, c: Context, w: Writer) -> None:
         body = await _body(c)
@@ -360,6 +408,7 @@ class Api:
             batch,
             origin,
             bool(origin),
+            _who(c).quarantine,  # handed out by a run in quarantine: it stays in quarantine
         )
         if person:
             note = (
@@ -382,9 +431,7 @@ class Api:
         reply(w, {"task": task_id, "thread": task_thread(task_id)}, 201)
 
     async def task(self, c: Context, w: Writer) -> None:
-        task = data.get_task(self.db, _id(c))
-        if task is None:
-            raise BadRequest("no such task", 404)
+        task = self._must_read_task(c, data.get_task(self.db, _id(c)))
         thread = task_thread(task.id)
         reply(
             w,
@@ -467,6 +514,7 @@ class Api:
     async def watch(self, c: Context, w: Writer) -> None:
         """For `bench watch`: questions that wait (with what they would change) and tasks that
         finished after `since` (a task's updated stamp)."""
+        _owner(c, "watch every question and result")
         since = c.req.query.get("since", "")
         approvals = data.list_approvals(self.db, "pending")
         tasks = data.tasks_by_id(self.db, [a.task_id for a in approvals if a.task_id])
@@ -504,9 +552,7 @@ class Api:
         )
 
     async def task_diff(self, c: Context, w: Writer) -> None:
-        task = data.get_task(self.db, _id(c))
-        if task is None:
-            raise BadRequest("no such task", 404)
+        task = self._must_read_task(c, data.get_task(self.db, _id(c)))
         reply(w, {"diff": await self.engine.diff(task)})
 
     # Action items, decisions, risks ---------------------------------------------------
@@ -646,7 +692,9 @@ class Api:
 
     async def approvals(self, c: Context, w: Writer) -> None:
         rows = data.list_approvals(self.db, c.req.query.get("status", "pending"))
-        reply(w, {"approvals": [asdict(a) for a in rows]})
+        caller = _who(c)
+        mine = [a for a in rows if caller.owner or self._reads_thread(caller, a.thread)]
+        reply(w, {"approvals": [asdict(a) for a in mine]})
 
     async def answer(self, c: Context, w: Writer) -> None:
         _owner(c, "answer a question")
@@ -661,7 +709,9 @@ class Api:
     # Timers -----------------------------------------------------------------
 
     async def timers(self, c: Context, w: Writer) -> None:
-        reply(w, {"timers": [asdict(t) for t in data.list_timers(self.db)]})
+        caller = _who(c)
+        rows = [t for t in data.list_timers(self.db) if caller.owner or t.agent == caller.agent]
+        reply(w, {"timers": [asdict(t) for t in rows]})
 
     async def timer_new(self, c: Context, w: Writer) -> None:
         body = await _body(c)
@@ -686,7 +736,7 @@ class Api:
         except ScheduleError as e:
             raise BadRequest(str(e)) from e
         timer_id = await self.db.write(
-            data.add_timer, agent, prompt, cron, iso(due), project, caller
+            data.add_timer, agent, prompt, cron, iso(due), project, caller, _who(c).quarantine
         )
         self.engine.wake()
         reply(w, {"timer": timer_id, "next_due": iso(due)}, 201)
@@ -733,6 +783,9 @@ class Api:
         run = data.get_run(self.db, run_id)
         if run is None:
             raise BadRequest("no such run", 404)
+        caller = _who(c)
+        if not (caller.run_id == run_id or self._reads_thread(caller, run.thread)):
+            raise BadRequest(f"{caller.agent} may not read run #{run_id}", 403)
         reply(w, {"run": asdict(run), "log": self.engine.log_lines(run_id)})
 
     # Bench itself: health, upgrades, rollback ------------------------------------------
@@ -946,6 +999,8 @@ class Api:
         caller = _who(c)
         if caller.owner:
             raise BadRequest("only an agent run asks for an MCP token", 403)
+        if caller.quarantine:
+            raise BadRequest("a run in quarantine gets no MCP token", 403)
         server = c.match.params["server"]
         agent = self.ws.settings().agents.get(caller.agent)
         if agent is None:
@@ -953,4 +1008,5 @@ class Api:
         grant = await self._accounts().grant(agent, server)
         if grant is None:
             raise BadRequest(f"{agent.name} may not use the MCP server {server}", 403)
+        self.engine.learn_token(caller.run_id, grant.token)  # no log line may carry it
         reply(w, {"headers": grant.headers()})

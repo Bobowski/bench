@@ -28,12 +28,13 @@ from app.pages.schedule import SchedulePage
 from app.pages.search import SearchPage
 from app.pages.setup import SetupPage
 from app.pages.tasks import TasksPage
-from app.workspace import Workspace, WorkspaceError
+from app.workspace import Workspace, WorkspaceError, private_state
 
 
 async def bootstrap(app: App, span: Span):
     config = Config.from_env()
     ws = Workspace(config.home)
+    private_state(config.state_dir)
     # Under the supervisor, `bench serve` holds the lock; without it, the server does.
     held = None if config.bench_supervised else lock.take(config.state_dir, config.stario_port)
     try:

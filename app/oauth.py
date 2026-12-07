@@ -204,6 +204,11 @@ def s256(verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
 
 
+def _safe(url: object) -> str:
+    """An endpoint URL from metadata, or '' when it is missing or not HTTPS (or loopback)."""
+    return url if isinstance(url, str) and secure(url) else ""
+
+
 def _json(r: httpx.Response) -> dict[str, Any]:
     try:
         value = loads(r.content or b"{}")
@@ -278,6 +283,8 @@ def server_metadata_urls(issuer: str) -> list[str]:
 async def auth_server(issuer: str) -> AuthServer:
     """The metadata of one authorization server. A document whose `issuer` is not the one
     Bench asked for is not used (RFC 8414 §3.3); a server without PKCE S256 is refused."""
+    if not secure(issuer):
+        raise OAuthError(f"the authorization server {issuer!r} is not HTTPS: Bench stops here")
     tried: list[str] = []
     async with client() as http:
         for url in server_metadata_urls(issuer):
@@ -306,9 +313,11 @@ async def auth_server(issuer: str) -> AuthServer:
                 issuer=issuer,
                 authorization_endpoint=d["authorization_endpoint"],
                 token_endpoint=d["token_endpoint"],
-                registration_endpoint=str(d.get("registration_endpoint") or ""),
-                revocation_endpoint=str(d.get("revocation_endpoint") or ""),
-                device_authorization_endpoint=str(d.get("device_authorization_endpoint") or ""),
+                # An endpoint that is not HTTPS (or this machine) does not count: Bench sends
+                # a client registration or a refresh token only over a safe line.
+                registration_endpoint=_safe(d.get("registration_endpoint")),
+                revocation_endpoint=_safe(d.get("revocation_endpoint")),
+                device_authorization_endpoint=_safe(d.get("device_authorization_endpoint")),
                 scopes_supported=tuple(cast(list[str], d.get("scopes_supported") or [])),
                 cimd=d.get("client_id_metadata_document_supported") is True,
                 iss_param=d.get("authorization_response_iss_parameter_supported") is True,
@@ -338,6 +347,8 @@ async def discover(url: str) -> Discovery:
     meta: dict[str, Any] = {}
     async with client() as http:
         for candidate in candidates:
+            if not secure(candidate):
+                continue  # a challenge may name any URL: Bench reads only HTTPS (or loopback)
             try:
                 r = await http.get(candidate, headers={"Accept": "application/json"})
             except httpx.HTTPError:
